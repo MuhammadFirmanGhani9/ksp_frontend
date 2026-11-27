@@ -27,10 +27,10 @@
 
     <div class="sidebar-heading">Pinjaman</div>
     <a href="pengajuan_pinjaman.php" class="<?= $page == 'pengajuan_pinjaman.php' ? 'active' : '' ?>"><i class="bi bi-file-earmark-text"></i> Pengajuan Pinjaman</a>
-    <?php if (in_array($current_role, ['Admin', 'Analis'])): ?>
+    <?php if (in_array($current_role, ['Admin', 'Analis'], true)): ?>
         <a href="analisis_pinjaman.php" class="<?= $page == 'analisis_pinjaman.php' ? 'active' : '' ?>"><i class="bi bi-calculator"></i> Analisis Kelayakan</a>
     <?php endif; ?>
-    <?php if (in_array($current_role, ['Admin', 'Manajer'])): ?>
+    <?php if (in_array($current_role, ['Admin', 'Manajer'], true)): ?>
         <a href="keputusan_pinjaman.php" class="<?= $page == 'keputusan_pinjaman.php' ? 'active' : '' ?>"><i class="bi bi-check2-circle"></i> Keputusan & Akad</a>
     <?php endif; ?>
     <a href="angsuran_pinjaman.php" class="<?= $page == 'angsuran_pinjaman.php' ? 'active' : '' ?>"><i class="bi bi-cash-stack"></i> Pencairan & Angsuran</a>
@@ -41,12 +41,12 @@
 
     <div class="sidebar-heading">Laporan & Master</div>
     <a href="laporan.php" class="<?= $page == 'laporan.php' ? 'active' : '' ?>"><i class="bi bi-file-bar-graph"></i> Laporan & Pengesahan</a>
-    <?php if ($current_role == 'Admin'): ?>
+    <?php if ($current_role === 'Admin'): ?>
         <a href="master_data.php" class="<?= $page == 'master_data.php' ? 'active' : '' ?>"><i class="bi bi-gear"></i> Data Master</a>
     <?php endif; ?>
 
     <div class="mt-auto pt-3 border-top border-secondary">
-        <a href="index.php" class="text-danger"><i class="bi bi-box-arrow-left"></i> Keluar (Login Page)</a>
+        <a href="logout.php" class="text-danger"><i class="bi bi-box-arrow-left"></i> Keluar</a>
     </div>
 </aside>
 <div class="main-content">

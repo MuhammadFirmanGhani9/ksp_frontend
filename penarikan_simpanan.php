@@ -1,12 +1,206 @@
-<?php include 'includes/header.php'; ?>
-<?php include 'includes/sidebar.php'; ?>
-<?php include 'includes/navbar.php'; ?>
-<?php include 'data_dummy.php'; ?>
+<?php
+require_once __DIR__ . '/config/app.php';
+require_login();
+
+$pdo = db();
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $action = (string)($_POST['action'] ?? '');
+
+    if ($action === 'ajukan') {
+        $idRekening = (int)($_POST['id_rekening'] ?? 0);
+        $nominal = (float)($_POST['nominal_penarikan'] ?? 0);
+        $idMetode = (int)($_POST['id_metode'] ?? 1);
+        $idBank = (int)($_POST['id_bank'] ?? 0);
+        $noRekTujuan = trim((string)($_POST['no_rekening_tujuan'] ?? ''));
+        $alasan = trim((string)($_POST['alasan_penarikan'] ?? ''));
+
+        if ($idRekening <= 0 || $nominal <= 0 || $alasan === '') {
+            set_flash('danger', 'Pilih rekening simpanan, isi nominal (> 0), dan alasan penarikan.');
+            redirect_to('penarikan_simpanan.php');
+        }
+
+        try {
+            $pdo->beginTransaction();
+
+            $stmtRek = $pdo->prepare('SELECT rs.*, a.nama_lengkap FROM rekening_simpanan rs JOIN anggota a ON a.id_anggota = rs.id_anggota WHERE rs.id_rekening = ? LIMIT 1');
+            $stmtRek->execute([$idRekening]);
+            $rek = $stmtRek->fetch();
+            if (!$rek) {
+                throw new RuntimeException('Rekening simpanan tidak ditemukan.');
+            }
+            if ((float)$rek['saldo'] < $nominal) {
+                throw new RuntimeException('Saldo rekening tidak mencukupi (Saldo tersedia: ' . rupiah($rek['saldo']) . ').');
+            }
+
+            $infoMetode = '';
+            $stMet = $pdo->prepare('SELECT nama_metode FROM metode_pembayaran WHERE id_metode_pembayaran = ?');
+            $stMet->execute([$idMetode]);
+            $namaMetode = (string)$stMet->fetchColumn();
+            if (stripos($namaMetode, 'Transfer') !== false && $idBank > 0) {
+                $stBk = $pdo->prepare('SELECT nama_bank FROM bank WHERE id_bank = ?');
+                $stBk->execute([$idBank]);
+                $namaBank = (string)$stBk->fetchColumn();
+                $infoMetode = " | Transfer {$namaBank}" . ($noRekTujuan !== '' ? " ({$noRekTujuan})" : '');
+            } else {
+                $infoMetode = " | {$namaMetode}";
+            }
+
+            $idStatus = get_or_create_ref($pdo, 'status_pengajuan', 'id_status_pengajuan', 'nama_status', 'Menunggu Keputusan');
+            $noPerm = generate_code($pdo, 'permintaan_penarikan', 'no_permintaan', 'TRK-' . date('Ym') . '-', 3);
+            $ts = now_ts();
+
+            $stmtIns = $pdo->prepare(
+                'INSERT INTO permintaan_penarikan (no_permintaan, id_rekening, tanggal_permintaan, jumlah_diminta, alasan, id_status_pengajuan, id_pengguna_petugas, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            );
+            $stmtIns->execute([$noPerm, $idRekening, today_date(), $nominal, $alasan . $infoMetode, $idStatus, current_user_id(), $ts, $ts]);
+
+            $pdo->commit();
+            set_flash('success', "Permintaan penarikan {$noPerm} atas nama {$rek['nama_lengkap']} berhasil diajukan.");
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            set_flash('danger', 'Gagal mengajukan penarikan: ' . $e->getMessage());
+        }
+        redirect_to('penarikan_simpanan.php');
+    }
+
+    if ($action === 'keputusan') {
+        $idPermintaan = (int)($_POST['id_permintaan_penarikan'] ?? 0);
+        $keputusan = trim((string)($_POST['keputusan'] ?? ''));
+        $ditundaSampai = trim((string)($_POST['ditunda_sampai'] ?? ''));
+        $ajukanKembali = trim((string)($_POST['dapat_diajukan_kembali'] ?? ''));
+        $catatanSurat = trim((string)($_POST['alasan'] ?? ''));
+        $idMetodeCair = (int)($_POST['id_metode_cair'] ?? 1);
+
+        if ($idPermintaan <= 0 || !in_array($keputusan, ['Disetujui', 'Ditunda', 'Ditolak'], true)) {
+            set_flash('danger', 'Data keputusan penarikan tidak valid.');
+            redirect_to('penarikan_simpanan.php');
+        }
+
+        try {
+            $pdo->beginTransaction();
+
+            $stmtP = $pdo->prepare(
+                'SELECT pk.*, rs.saldo, rs.id_anggota, a.nama_lengkap, sp.nama_status
+                 FROM permintaan_penarikan pk
+                 JOIN rekening_simpanan rs ON rs.id_rekening = pk.id_rekening
+                 JOIN anggota a ON a.id_anggota = rs.id_anggota
+                 JOIN status_pengajuan sp ON sp.id_status_pengajuan = pk.id_status_pengajuan
+                 WHERE pk.id_permintaan_penarikan = ? FOR UPDATE'
+            );
+            $stmtP->execute([$idPermintaan]);
+            $perm = $stmtP->fetch();
+            if (!$perm) {
+                throw new RuntimeException('Permintaan penarikan tidak ditemukan.');
+            }
+            if (in_array($perm['nama_status'], ['Disetujui', 'Ditolak', 'Selesai'], true)) {
+                throw new RuntimeException('Permintaan penarikan ini sudah memiliki keputusan final.');
+            }
+
+            $idStatusBaru = get_or_create_ref($pdo, 'status_pengajuan', 'id_status_pengajuan', 'nama_status', $keputusan);
+            $ts = now_ts();
+            $today = today_date();
+
+            $pesanParts = ["Keputusan: {$keputusan}."];
+            if ($keputusan === 'Ditunda' && $ditundaSampai !== '') {
+                $pesanParts[] = "Ditunda sampai: {$ditundaSampai}.";
+            }
+            if ($ajukanKembali !== '') {
+                $pesanParts[] = "Dapat diajukan kembali: {$ajukanKembali}.";
+            }
+            if ($catatanSurat !== '') {
+                $pesanParts[] = "Catatan: {$catatanSurat}";
+            }
+            $pesanLengkap = implode(' ', $pesanParts);
+
+            $noSurat = generate_code($pdo, 'pemberitahuan_penarikan', 'no_pemberitahuan', 'SRT-TRK-' . date('Ym') . '-', 3);
+            $stmtSurat = $pdo->prepare(
+                'INSERT INTO pemberitahuan_penarikan (no_pemberitahuan, id_permintaan_penarikan, tanggal_pemberitahuan, pesan, id_pengguna_pengirim, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)'
+            );
+            $stmtSurat->execute([$noSurat, $idPermintaan, $today, $pesanLengkap, current_user_id(), $ts, $ts]);
+
+            // Jika Disetujui, langsung proses pengurangan saldo + kas keluar + transaksi_simpanan
+            if ($keputusan === 'Disetujui') {
+                $rekStmt = $pdo->prepare('SELECT * FROM rekening_simpanan WHERE id_rekening = ? FOR UPDATE');
+                $rekStmt->execute([(int)$perm['id_rekening']]);
+                $rek = $rekStmt->fetch();
+                $jumlah = (float)$perm['jumlah_diminta'];
+                if ((float)$rek['saldo'] < $jumlah) {
+                    throw new RuntimeException('Saldo rekening saat ini tidak mencukupi untuk pencairan (' . rupiah($rek['saldo']) . ').');
+                }
+
+                $saldoSebelum = (float)$rek['saldo'];
+                $saldoSesudah = $saldoSebelum - $jumlah;
+
+                $idKategoriKas = get_or_create_ref($pdo, 'kategori_kas', 'id_kategori_kas', 'nama_kategori', 'Penarikan Simpanan', ['arus' => 'Keluar']);
+                $ketKas = "Penarikan Simpanan {$perm['no_permintaan']} - {$perm['nama_lengkap']}";
+                $kas = create_kas_and_kuitansi($pdo, $today, 'Keluar', $idKategoriKas, $idMetodeCair, $jumlah, $ketKas, current_user_id());
+
+                $noTrxSmp = generate_code($pdo, 'transaksi_simpanan', 'no_transaksi_simpanan', 'SMP-' . date('Ym') . '-', 4);
+                $stmtTrx = $pdo->prepare(
+                    'INSERT INTO transaksi_simpanan (no_transaksi_simpanan, id_rekening, jenis_mutasi, tanggal_transaksi, jumlah, saldo_sebelum, saldo_sesudah, id_transaksi_kas, id_pengguna_petugas, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                );
+                $stmtTrx->execute([$noTrxSmp, (int)$rek['id_rekening'], 'Penarikan', $today, $jumlah, $saldoSebelum, $saldoSesudah, $kas['id_transaksi_kas'], current_user_id(), $ts, $ts]);
+
+                $pdo->prepare('UPDATE rekening_simpanan SET saldo = ?, updated_at = ? WHERE id_rekening = ?')
+                    ->execute([$saldoSesudah, $ts, (int)$rek['id_rekening']]);
+            }
+
+            $pdo->prepare('UPDATE permintaan_penarikan SET id_status_pengajuan = ?, updated_at = ? WHERE id_permintaan_penarikan = ?')
+                ->execute([$idStatusBaru, $ts, $idPermintaan]);
+
+            $pdo->commit();
+            set_flash('success', "Keputusan penarikan ({$keputusan}) berhasil disimpan dengan surat {$noSurat}.");
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            set_flash('danger', 'Gagal memproses keputusan penarikan: ' . $e->getMessage());
+        }
+        redirect_to('penarikan_simpanan.php');
+    }
+}
+
+$listPenarikan = $pdo->query(
+    'SELECT pk.*, rs.no_rekening, rs.saldo, a.no_anggota, a.nama_lengkap, js.nama_simpanan, sp.nama_status,
+            (SELECT pp.no_pemberitahuan FROM pemberitahuan_penarikan pp WHERE pp.id_permintaan_penarikan = pk.id_permintaan_penarikan ORDER BY pp.id_pemberitahuan DESC LIMIT 1) AS no_surat_terakhir,
+            (SELECT pp.pesan FROM pemberitahuan_penarikan pp WHERE pp.id_permintaan_penarikan = pk.id_permintaan_penarikan ORDER BY pp.id_pemberitahuan DESC LIMIT 1) AS pesan_terakhir
+     FROM permintaan_penarikan pk
+     JOIN rekening_simpanan rs ON rs.id_rekening = pk.id_rekening
+     JOIN anggota a ON a.id_anggota = rs.id_anggota
+     JOIN jenis_simpanan js ON js.id_jenis_simpanan = rs.id_jenis_simpanan
+     JOIN status_pengajuan sp ON sp.id_status_pengajuan = pk.id_status_pengajuan
+     ORDER BY pk.id_permintaan_penarikan DESC'
+)->fetchAll();
+
+$listRekeningSukarela = $pdo->query(
+    "SELECT rs.id_rekening, rs.no_rekening, rs.saldo, a.no_anggota, a.nama_lengkap, js.nama_simpanan
+     FROM rekening_simpanan rs
+     JOIN anggota a ON a.id_anggota = rs.id_anggota
+     JOIN jenis_simpanan js ON js.id_jenis_simpanan = rs.id_jenis_simpanan
+     WHERE rs.status = 'Aktif'
+     ORDER BY (js.nama_simpanan LIKE '%Sukarela%') DESC, a.nama_lengkap ASC"
+)->fetchAll();
+
+$listBank = $pdo->query('SELECT id_bank, nama_bank FROM bank ORDER BY nama_bank')->fetchAll();
+$listMetode = $pdo->query("SELECT id_metode_pembayaran, nama_metode FROM metode_pembayaran WHERE nama_metode IN ('Tunai', 'Transfer Bank') ORDER BY id_metode_pembayaran")->fetchAll();
+$autoNoPerm = generate_code($pdo, 'permintaan_penarikan', 'no_permintaan', 'TRK-' . date('Ym') . '-', 3);
+$autoNoSurat = generate_code($pdo, 'pemberitahuan_penarikan', 'no_pemberitahuan', 'SRT-TRK-' . date('Ym') . '-', 3);
+
+include 'includes/header.php';
+include 'includes/sidebar.php';
+include 'includes/navbar.php';
+?>
 
 <div class="d-flex justify-content-between align-items-center mb-4">
     <div>
         <h4 class="fw-bold mb-1">Permintaan Penarikan Simpanan</h4>
-        <p class="text-muted small mb-0">Pengajuan penarikan saldo simpanan sukarela serta penerbitan surat keputusan penarikan.</p>
+        <p class="text-muted small mb-0">Pengajuan penarikan saldo simpanan serta penerbitan surat keputusan penarikan.</p>
     </div>
     <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modalTarik">
         <i class="bi bi-plus-lg me-1"></i> Ajukan Penarikan
@@ -19,28 +213,62 @@
             <thead class="table-light">
                 <tr>
                     <th>No. Formulir</th>
-                    <th>Anggota</th>
+                    <th>Anggota & Rekening</th>
                     <th>Nominal Penarikan</th>
-                    <th>Rekening Tujuan</th>
-                    <th>Alasan</th>
+                    <th>Alasan & Info Tujuan</th>
                     <th>Status</th>
                     <th class="text-end">Aksi</th>
                 </tr>
             </thead>
             <tbody>
-                <tr>
-                    <td class="fw-semibold">TRK-202611-014</td>
-                    <td>Siti Aminah <br><small class="text-muted">ANG-2026-0002</small></td>
-                    <td class="fw-bold text-danger">Rp 2.500.000</td>
-                    <td>Bank Nagari<br><small class="text-muted">2100.0210.88912-1</small></td>
-                    <td>Keperluan biaya pendidikan</td>
-                    <td><span class="badge bg-warning text-dark">Menunggu Keputusan</span></td>
-                    <td class="text-end">
-                        <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalSuratTarik">
-                            <i class="bi bi-envelope-paper"></i> Proses Keputusan
-                        </button>
-                    </td>
-                </tr>
+                <?php if (empty($listPenarikan)): ?>
+                    <tr>
+                        <td colspan="6" class="text-center text-muted py-4">Belum ada permintaan penarikan simpanan.</td>
+                    </tr>
+                <?php else: ?>
+                    <?php foreach ($listPenarikan as $pk): ?>
+                        <tr>
+                            <td class="fw-semibold">
+                                <?= e($pk['no_permintaan']) ?>
+                                <br><small class="text-muted"><?= e($pk['tanggal_permintaan']) ?></small>
+                            </td>
+                            <td>
+                                <?= e($pk['nama_lengkap']) ?> <br>
+                                <small class="text-muted"><?= e($pk['no_anggota']) ?> — <?= e($pk['nama_simpanan']) ?></small>
+                            </td>
+                            <td class="fw-bold text-danger"><?= rupiah($pk['jumlah_diminta']) ?></td>
+                            <td class="small">
+                                <?= e($pk['alasan']) ?>
+                                <?php if (!empty($pk['no_surat_terakhir'])): ?>
+                                    <div class="text-muted mt-1"><i class="bi bi-envelope-check"></i> <?= e($pk['no_surat_terakhir']) ?>: <?= e($pk['pesan_terakhir']) ?></div>
+                                <?php endif; ?>
+                            </td>
+                            <td>
+                                <?php
+                                $badge = match ($pk['nama_status']) {
+                                    'Disetujui', 'Selesai' => 'bg-success',
+                                    'Ditolak' => 'bg-danger',
+                                    'Ditunda' => 'bg-secondary',
+                                    default => 'bg-warning text-dark',
+                                };
+                                ?>
+                                <span class="badge <?= $badge ?>"><?= e($pk['nama_status']) ?></span>
+                            </td>
+                            <td class="text-end">
+                                <?php if (!in_array($pk['nama_status'], ['Disetujui', 'Ditolak', 'Selesai'], true)): ?>
+                                    <button class="btn btn-sm btn-outline-primary"
+                                            data-bs-toggle="modal"
+                                            data-bs-target="#modalSuratTarik"
+                                            onclick="isiModalKeputusan(<?= (int)$pk['id_permintaan_penarikan'] ?>, '<?= e($pk['no_permintaan']) ?>', '<?= e($pk['nama_lengkap']) ?>')">
+                                        <i class="bi bi-envelope-paper"></i> Proses Keputusan
+                                    </button>
+                                <?php else: ?>
+                                    <span class="text-muted small">Selesai</span>
+                                <?php endif; ?>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                <?php endif; ?>
             </tbody>
         </table>
     </div>
@@ -49,41 +277,46 @@
 <!-- Modal Form Pengajuan Penarikan -->
 <div class="modal fade" id="modalTarik" tabindex="-1">
     <div class="modal-dialog">
-        <form class="modal-content" method="POST">
+        <form class="modal-content" method="POST" action="penarikan_simpanan.php">
+            <input type="hidden" name="action" value="ajukan">
             <div class="modal-header">
                 <h6 class="modal-title fw-bold">Form Permintaan Penarikan Simpanan</h6>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
                 <div class="mb-3">
-                    <label class="form-label small fw-semibold">No. Formulir</label>
-                    <input type="text" name="no_formulir" class="form-control bg-light" value="TRK-202611-015" readonly>
+                    <label class="form-label small fw-semibold">No. Formulir (Otomatis)</label>
+                    <input type="text" class="form-control bg-light" value="<?= e($autoNoPerm) ?>" readonly>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label small fw-semibold">Anggota *</label>
-                    <select name="id_anggota" class="form-select">
-                        <?php foreach ($dummy_anggota as $ang): ?>
-                            <option value="<?= $ang['id_anggota'] ?>"><?= $ang['no_anggota'] ?> - <?= $ang['nama_lengkap'] ?></option>
+                    <label class="form-label small fw-semibold">Rekening Simpanan Anggota *</label>
+                    <select name="id_rekening" class="form-select" required>
+                        <?php foreach ($listRekeningSukarela as $rk): ?>
+                            <option value="<?= (int)$rk['id_rekening'] ?>">
+                                <?= e($rk['no_anggota']) ?> - <?= e($rk['nama_lengkap']) ?> | <?= e($rk['nama_simpanan']) ?> (Saldo: <?= rupiah($rk['saldo']) ?>)
+                            </option>
                         <?php endforeach; ?>
                     </select>
                 </div>
                 <div class="mb-3">
                     <label class="form-label small fw-semibold">Nominal Penarikan (Rp) *</label>
-                    <input type="number" name="nominal_penarikan" class="form-control" required>
+                    <input type="number" name="nominal_penarikan" class="form-control" min="1000" required>
                 </div>
                 <div class="row g-2 mb-3">
                     <div class="col-md-6">
                         <label class="form-label small fw-semibold">Metode Pencairan</label>
                         <select name="id_metode" class="form-select">
-                            <option value="2">Transfer Bank</option>
-                            <option value="1">Tunai</option>
+                            <?php foreach ($listMetode as $mt): ?>
+                                <option value="<?= (int)$mt['id_metode_pembayaran'] ?>"><?= e($mt['nama_metode']) ?></option>
+                            <?php endforeach; ?>
                         </select>
                     </div>
                     <div class="col-md-6">
-                        <label class="form-label small fw-semibold">Bank Tujuan</label>
+                        <label class="form-label small fw-semibold">Bank Tujuan (Jika Transfer)</label>
                         <select name="id_bank" class="form-select">
-                            <?php foreach ($ref_bank as $i => $bk): ?>
-                                <option value="<?= $i+1 ?>"><?= $bk ?></option>
+                            <option value="0">- Pilih Bank -</option>
+                            <?php foreach ($listBank as $bk): ?>
+                                <option value="<?= (int)$bk['id_bank'] ?>"><?= e($bk['nama_bank']) ?></option>
                             <?php endforeach; ?>
                         </select>
                     </div>
@@ -93,7 +326,7 @@
                     <input type="text" name="no_rekening_tujuan" class="form-control" placeholder="Nomor rekening anggota">
                 </div>
                 <div class="mb-0">
-                    <label class="form-label small fw-semibold">Alasan Penarikan</label>
+                    <label class="form-label small fw-semibold">Alasan Penarikan *</label>
                     <textarea name="alasan_penarikan" class="form-control" rows="2" required></textarea>
                 </div>
             </div>
@@ -104,30 +337,43 @@
     </div>
 </div>
 
-<!-- Modal Penerbitan Surat Pemberitahuan Penarikan (PEMBERITAHUAN_PENARIKAN) -->
+<!-- Modal Penerbitan Surat Pemberitahuan Penarikan -->
 <div class="modal fade" id="modalSuratTarik" tabindex="-1">
     <div class="modal-dialog">
-        <form class="modal-content" method="POST">
+        <form class="modal-content" method="POST" action="penarikan_simpanan.php">
+            <input type="hidden" name="action" value="keputusan">
+            <input type="hidden" name="id_permintaan_penarikan" id="kepIdPermintaan" value="">
             <div class="modal-header">
                 <h6 class="modal-title fw-bold">Surat Pemberitahuan Keputusan Penarikan</h6>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
+                <div class="alert alert-light border small py-2 mb-3" id="kepInfoLabel">Pilih permintaan penarikan.</div>
                 <div class="mb-3">
-                    <label class="form-label small fw-semibold">No. Surat</label>
-                    <input type="text" name="no_surat" class="form-control bg-light" value="SRT-TRK-202611-014" readonly>
-                </div>
-                <div class="mb-3">
-                    <label class="form-label small fw-semibold">Keputusan *</label>
-                    <select name="keputusan" class="form-select">
-                        <option value="Disetujui">Disetujui (Siap Dicairkan)</option>
-                        <option value="Ditunda">Ditunda Sementara</option>
-                        <option value="Ditolak">Ditolak</option>
-                    </select>
+                    <label class="form-label small fw-semibold">No. Surat (Otomatis)</label>
+                    <input type="text" class="form-control bg-light" value="<?= e($autoNoSurat) ?>" readonly>
                 </div>
                 <div class="row g-2 mb-3">
                     <div class="col-6">
-                        <label class="form-label small fw-semibold">Ditunda Sampai (Jika Ditunda)</label>
+                        <label class="form-label small fw-semibold">Keputusan *</label>
+                        <select name="keputusan" class="form-select">
+                            <option value="Disetujui">Disetujui (Cairkan Saldo)</option>
+                            <option value="Ditunda">Ditunda Sementara</option>
+                            <option value="Ditolak">Ditolak</option>
+                        </select>
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label small fw-semibold">Metode Pencairan</label>
+                        <select name="id_metode_cair" class="form-select">
+                            <?php foreach ($listMetode as $mt): ?>
+                                <option value="<?= (int)$mt['id_metode_pembayaran'] ?>"><?= e($mt['nama_metode']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                </div>
+                <div class="row g-2 mb-3">
+                    <div class="col-6">
+                        <label class="form-label small fw-semibold">Ditunda Sampai</label>
                         <input type="date" name="ditunda_sampai" class="form-control">
                     </div>
                     <div class="col-6">
@@ -141,10 +387,17 @@
                 </div>
             </div>
             <div class="modal-footer">
-                <button type="submit" class="btn btn-success btn-sm">Terbitkan Surat</button>
+                <button type="submit" class="btn btn-success btn-sm">Terbitkan Surat & Proses</button>
             </div>
         </form>
     </div>
 </div>
+
+<script>
+function isiModalKeputusan(id, noPerm, nama) {
+    document.getElementById('kepIdPermintaan').value = id;
+    document.getElementById('kepInfoLabel').textContent = 'Permintaan: ' + noPerm + ' — ' + nama;
+}
+</script>
 
 <?php include 'includes/footer.php'; ?>

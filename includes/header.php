@@ -1,14 +1,7 @@
 <?php
-if (session_status() === PHP_SESSION_NONE) {
-    session_start();
-}
-if (!isset($_SESSION['role'])) {
-    $_SESSION['role'] = 'Admin';
-}
-if (isset($_GET['set_role'])) {
-    $_SESSION['role'] = htmlspecialchars($_GET['set_role']);
-}
-$current_role = $_SESSION['role'];
+require_once __DIR__ . '/../config/app.php';
+require_login();
+$current_role = current_role();
 ?>
 <!DOCTYPE html>
 <html lang="id">
@@ -116,6 +109,10 @@ $current_role = $_SESSION['role'];
             border-radius: 12px;
             overflow: hidden;
             box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+        }
+        @media print {
+            .sidebar, .topbar, .no-print { display: none !important; }
+            .content-body { padding: 0 !important; }
         }
     </style>
 </head>
