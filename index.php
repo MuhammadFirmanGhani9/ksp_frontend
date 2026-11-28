@@ -103,7 +103,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     <div class="mt-4 pt-3 border-top small text-muted">
         <div class="fw-semibold mb-1">Akun Demo (password: <code>password123</code>):</div>
-        <div><code>admin_ksp</code>, <code>kasir_rina</code>, <code>analis_dedi</code>, <code>manajer_hendra</code>, <code>payroll_sari</code></div>
+        <div><code>admin</code>, <code>kasir_rina</code>, <code>analis_dedi</code>, <code>manajer_hendra</code>, <code>payroll_sari</code></div>
     </div>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>

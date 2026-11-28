@@ -17,7 +17,7 @@ INSERT IGNORE INTO `peran` (`id_peran`, `nama_peran`, `created_at`, `updated_at`
 
 -- 2. Master Pengguna (password: password123)
 INSERT IGNORE INTO `pengguna` (`id_pengguna`, `id_peran`, `nama_lengkap`, `username`, `password_hash`, `aktif`, `created_at`, `updated_at`) VALUES
-(1, 1, 'Ahmad Fauzi', 'admin_ksp', '$2y$10$YLcxVnae8Fklx/4fnsvtXeAVmZWzDdyL7f2AAIqR.2UWUZvWxiGFG', 1, NOW(), NOW()),
+(1, 1, 'Ahmad Fauzi', 'admin', '$2y$10$YLcxVnae8Fklx/4fnsvtXeAVmZWzDdyL7f2AAIqR.2UWUZvWxiGFG', 1, NOW(), NOW()),
 (2, 2, 'Rina Marlina', 'kasir_rina', '$2y$10$YLcxVnae8Fklx/4fnsvtXeAVmZWzDdyL7f2AAIqR.2UWUZvWxiGFG', 1, NOW(), NOW()),
 (3, 3, 'Dedi Kurniawan', 'analis_dedi', '$2y$10$YLcxVnae8Fklx/4fnsvtXeAVmZWzDdyL7f2AAIqR.2UWUZvWxiGFG', 1, NOW(), NOW()),
 (4, 4, 'Hendra Wijaya', 'manajer_hendra', '$2y$10$YLcxVnae8Fklx/4fnsvtXeAVmZWzDdyL7f2AAIqR.2UWUZvWxiGFG', 1, NOW(), NOW()),

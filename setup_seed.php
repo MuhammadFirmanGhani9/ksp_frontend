@@ -33,9 +33,12 @@ try {
         $pdo->exec($clean);
     }
 
+    // Jika sebelumnya sudah memakai admin_ksp, ubah otomatis menjadi admin
+    $pdo->exec("UPDATE pengguna SET username = 'admin' WHERE username = 'admin_ksp'");
+
     // Pastikan password semua user demo diset ke password123
     $upd = $pdo->prepare('UPDATE pengguna SET password_hash = ? WHERE username IN (?, ?, ?, ?, ?)');
-    $upd->execute([$hash, 'admin_ksp', 'kasir_rina', 'analis_dedi', 'manajer_hendra', 'payroll_sari']);
+    $upd->execute([$hash, 'admin', 'kasir_rina', 'analis_dedi', 'manajer_hendra', 'payroll_sari']);
 
     if (PHP_SAPI === 'cli') {
         echo "Seeder berhasil dijalankan! Semua akun demo menggunakan password: password123\n";
@@ -47,7 +50,7 @@ try {
             . "<h4 class='fw-bold text-success mb-2'>Seeder Database Berhasil!</h4>"
             . "<p class='small text-muted'>Data master referensi, akun petugas, dan data contoh awal telah masuk ke database <code>koperasi_db</code>.</p>"
             . "<table class='table table-sm small mb-3'><thead><tr><th>Username</th><th>Password</th><th>Peran</th></tr></thead><tbody>"
-            . "<tr><td><code>admin_ksp</code></td><td><code>password123</code></td><td>Admin</td></tr>"
+            . "<tr><td><code>admin</code></td><td><code>password123</code></td><td>Admin</td></tr>"
             . "<tr><td><code>kasir_rina</code></td><td><code>password123</code></td><td>Kasir</td></tr>"
             . "<tr><td><code>analis_dedi</code></td><td><code>password123</code></td><td>Analis</td></tr>"
             . "<tr><td><code>manajer_hendra</code></td><td><code>password123</code></td><td>Manajer</td></tr>"
