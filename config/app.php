@@ -74,6 +74,50 @@ function redirect_to(string $url): void
     exit;
 }
 
+function csrf_token(): string
+{
+    if (empty($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf_token'];
+}
+
+function csrf_field(): string
+{
+    return '<input type="hidden" name="csrf_token" value="' . e(csrf_token()) . '">';
+}
+
+function verify_csrf(): bool
+{
+    $token = (string)($_POST['csrf_token'] ?? '');
+    return $token !== '' && !empty($_SESSION['csrf_token']) && hash_equals($_SESSION['csrf_token'], $token);
+}
+
+function require_csrf(string $redirectUrl): void
+{
+    if (!verify_csrf()) {
+        set_flash('danger', 'Sesi formulir tidak valid atau sudah kedaluwarsa. Silakan coba lagi.');
+        redirect_to($redirectUrl);
+    }
+}
+
+/**
+ * Ekspor array baris data sebagai file CSV (UTF-8 BOM agar rapi di Excel).
+ */
+function export_csv(string $filename, array $headers, array $rows): void
+{
+    header('Content-Type: text/csv; charset=UTF-8');
+    header('Content-Disposition: attachment; filename="' . $filename . '"');
+    $out = fopen('php://output', 'w');
+    fwrite($out, "\xEF\xBB\xBF");
+    fputcsv($out, $headers);
+    foreach ($rows as $row) {
+        fputcsv($out, $row);
+    }
+    fclose($out);
+    exit;
+}
+
 function is_logged_in(): bool
 {
     return !empty($_SESSION['user_id']);
@@ -99,6 +143,30 @@ function current_real_role(): string
     return (string)($_SESSION['real_role'] ?? current_role());
 }
 
+function current_username(): string
+{
+    return (string)($_SESSION['username'] ?? '');
+}
+
+/**
+ * Hanya akun resmi dengan username 'admin' dan peran asli 'Admin' yang berhak membuka Halaman Admin.
+ */
+function is_super_admin(): bool
+{
+    return is_logged_in()
+        && strtolower(current_username()) === 'admin'
+        && current_real_role() === 'Admin';
+}
+
+function require_super_admin(): void
+{
+    require_login();
+    if (!is_super_admin()) {
+        set_flash('danger', 'Akses ditolak. Halaman Admin hanya dapat diakses dengan login username "admin".');
+        redirect_to('dashboard.php');
+    }
+}
+
 function require_login(): void
 {
     if (!is_logged_in()) {
@@ -106,20 +174,23 @@ function require_login(): void
         redirect_to('index.php');
     }
 
-    // Izinkan Admin mengganti peran tampilan untuk keperluan demo
-    if (isset($_GET['set_role']) && current_real_role() === 'Admin') {
-        $allowed = ['Admin', 'Kasir', 'Analis', 'Manajer', 'Petugas Penggajian'];
+    // Izinkan akun admin mengganti peran tampilan sementara untuk keperluan demo
+    if (isset($_GET['set_role']) && is_super_admin()) {
+        $allowed = ['Admin', 'Kasir', 'Analis', 'Manajer', 'Petugas Penggajian', 'Anggota'];
         $target = trim((string)$_GET['set_role']);
         if (in_array($target, $allowed, true)) {
             $_SESSION['role'] = $target;
         }
         $cleanUrl = strtok($_SERVER['REQUEST_URI'], '?');
-        redirect_to($cleanUrl ?: 'dashboard.php');
+        redirect_to($cleanUrl ?: 'admin.php');
     }
 }
 
 function require_role(array $allowedRoles): void
 {
+    if (is_super_admin()) {
+        return;
+    }
     if (!in_array(current_role(), $allowedRoles, true)) {
         set_flash('danger', 'Akses ditolak. Peran Anda (' . current_role() . ') tidak memiliki izin membuka halaman ini.');
         redirect_to('dashboard.php');

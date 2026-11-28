@@ -14,6 +14,7 @@ $allowedFields = [
 ];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('perubahan_data.php');
     $action = (string)($_POST['action'] ?? '');
 
     if ($action === 'ajukan') {
@@ -269,6 +270,7 @@ include 'includes/navbar.php';
                             <td class="text-end">
                                 <?php if ($ubh['status'] === 'Menunggu Konfirmasi'): ?>
                                     <form method="POST" action="perubahan_data.php" class="d-inline">
+                                        <?= csrf_field() ?>
                                         <input type="hidden" name="id_permohonan" value="<?= (int)$ubh['id_permohonan'] ?>">
                                         <button type="submit" name="action" value="konfirmasi" class="btn btn-sm btn-success" onclick="return confirm('Konfirmasi dan terapkan perubahan ke profil anggota?')">
                                             <i class="bi bi-check-lg"></i> Konfirmasi
@@ -293,6 +295,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalAjukanUbah" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="perubahan_data.php" enctype="multipart/form-data">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="ajukan">
             <div class="modal-header">
                 <h6 class="modal-title fw-bold">Form Permohonan Perubahan Data</h6>

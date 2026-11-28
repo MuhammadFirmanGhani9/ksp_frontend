@@ -5,6 +5,7 @@ require_login();
 $pdo = db();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('angsuran_pinjaman.php');
     $action = (string)($_POST['action'] ?? '');
 
     if ($action === 'pencairan') {
@@ -142,7 +143,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// Daftar seluruh pinjaman
 $listPinjaman = $pdo->query(
     'SELECT p.*, a.no_anggota, a.nama_lengkap, sp.nama_status
      FROM pinjaman p
@@ -151,7 +151,6 @@ $listPinjaman = $pdo->query(
      ORDER BY p.id_pinjaman DESC'
 )->fetchAll();
 
-// Pinjaman siap cair (Menunggu Pencairan)
 $siapCair = array_values(array_filter($listPinjaman, fn($p) => $p['nama_status'] === 'Menunggu Pencairan'));
 
 $selectedId = (int)($_GET['id_pinjaman'] ?? 0);
@@ -164,6 +163,7 @@ foreach ($listPinjaman as $p) {
 }
 
 $listJadwal = [];
+$jmlLunas = 0;
 if ($selectedPinjaman) {
     $stJdw = $pdo->prepare(
         'SELECT j.*, pa.no_pembayaran, pa.tanggal_bayar
@@ -174,25 +174,41 @@ if ($selectedPinjaman) {
     );
     $stJdw->execute([(int)$selectedPinjaman['id_pinjaman']]);
     $listJadwal = $stJdw->fetchAll();
+    foreach ($listJadwal as $jw) {
+        if ($jw['status'] === 'Lunas') {
+            $jmlLunas++;
+        }
+    }
 }
+
+$totalJadwal = count($listJadwal);
+$persenLunas = $totalJadwal > 0 ? round(($jmlLunas / $totalJadwal) * 100) : 0;
 
 $listMetode = $pdo->query('SELECT id_metode_pembayaran, nama_metode FROM metode_pembayaran ORDER BY id_metode_pembayaran')->fetchAll();
 $autoNoPencairan = generate_code($pdo, 'pencairan_pinjaman', 'no_pencairan', 'PCR-' . date('Ym') . '-', 3);
 $autoNoBayar = generate_code($pdo, 'pembayaran_angsuran', 'no_pembayaran', 'ANGS-' . date('Ym') . '-', 4);
+$todayTs = strtotime(today_date());
 
 include 'includes/header.php';
 include 'includes/sidebar.php';
 include 'includes/navbar.php';
 ?>
 
-<div class="d-flex justify-content-between align-items-center mb-4">
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4 no-print">
     <div>
         <h4 class="fw-bold mb-1">Pencairan & Jadwal Angsuran Pinjaman</h4>
         <p class="text-muted small mb-0">Realisasi pencairan dana oleh kasir dan kartu kontrol angsuran bulanan anggota.</p>
     </div>
-    <button class="btn btn-success btn-sm" data-bs-toggle="modal" data-bs-target="#modalPencairan" <?= empty($siapCair) ? 'disabled' : '' ?>>
-        <i class="bi bi-cash-coin me-1"></i> Input Pencairan Pinjaman (<?= count($siapCair) ?>)
-    </button>
+    <div class="d-flex gap-2">
+        <?php if ($selectedPinjaman): ?>
+            <button type="button" onclick="window.print()" class="btn btn-outline-secondary btn-sm">
+                <i class="bi bi-printer me-1"></i> Cetak Kartu Angsuran
+            </button>
+        <?php endif; ?>
+        <button class="btn btn-success btn-sm" data-bs-toggle="modal" data-bs-target="#modalPencairan" <?= empty($siapCair) ? 'disabled' : '' ?>>
+            <i class="bi bi-cash-coin me-1"></i> Input Pencairan Pinjaman (<?= count($siapCair) ?>)
+        </button>
+    </div>
 </div>
 
 <?php if (empty($listPinjaman)): ?>
@@ -202,8 +218,8 @@ include 'includes/navbar.php';
 <?php else: ?>
     <!-- Kartu Info Pinjaman Terpilih -->
     <div class="stat-card mb-4">
-        <div class="row align-items-center g-3">
-            <div class="col-md-4">
+        <div class="row align-items-center g-3 mb-3">
+            <div class="col-md-4 no-print">
                 <form method="GET" action="angsuran_pinjaman.php">
                     <label class="form-label small text-muted mb-1">Pilih Rekening Pinjaman</label>
                     <select name="id_pinjaman" class="form-select form-select-sm fw-semibold" onchange="this.form.submit()">
@@ -239,6 +255,15 @@ include 'includes/navbar.php';
                 <span class="badge <?= $stBadge ?>">Status: <?= e($selectedPinjaman['nama_status']) ?></span>
             </div>
         </div>
+        <div class="pt-2 border-top">
+            <div class="d-flex justify-content-between small mb-1">
+                <span>Progres Pelunasan — <strong><?= e($selectedPinjaman['no_pinjaman']) ?></strong> (<?= e($selectedPinjaman['nama_lengkap']) ?>)</span>
+                <strong><?= $jmlLunas ?> / <?= $totalJadwal ?> Angsuran Lunas (<?= $persenLunas ?>%)</strong>
+            </div>
+            <div class="progress" style="height: 8px;">
+                <div class="progress-bar bg-success" style="width: <?= $persenLunas ?>%"></div>
+            </div>
+        </div>
     </div>
 
     <!-- Tabel Jadwal Angsuran -->
@@ -248,20 +273,30 @@ include 'includes/navbar.php';
             <table class="table table-hover align-middle mb-0">
                 <thead class="table-light">
                     <tr>
-                        <th>Angsuran Ke</th>
+                        <th>Ke</th>
                         <th>Jatuh Tempo</th>
                         <th>Pokok</th>
                         <th>Jasa (Bunga)</th>
                         <th>Total Tagihan</th>
                         <th>Status Bayar</th>
-                        <th class="text-end">Aksi</th>
+                        <th class="text-end no-print">Aksi</th>
                     </tr>
                 </thead>
                 <tbody>
                     <?php foreach ($listJadwal as $j): ?>
-                        <tr>
+                        <?php
+                        $dueTs = strtotime($j['tanggal_jatuh_tempo']);
+                        $isOverdue = ($j['status'] !== 'Lunas' && $selectedPinjaman['nama_status'] === 'Berjalan' && $dueTs < $todayTs);
+                        $hariTelat = $isOverdue ? (int)floor(($todayTs - $dueTs) / 86400) : 0;
+                        ?>
+                        <tr class="<?= $isOverdue ? 'table-danger' : '' ?>">
                             <td class="fw-semibold"><?= (int)$j['angsuran_ke'] ?></td>
-                            <td><?= e($j['tanggal_jatuh_tempo']) ?></td>
+                            <td>
+                                <?= e($j['tanggal_jatuh_tempo']) ?>
+                                <?php if ($isOverdue): ?>
+                                    <br><span class="badge bg-danger">Terlambat <?= $hariTelat ?> hari</span>
+                                <?php endif; ?>
+                            </td>
                             <td><?= rupiah($j['pokok_tagihan']) ?></td>
                             <td><?= rupiah($j['bunga_tagihan']) ?></td>
                             <td class="fw-semibold"><?= rupiah($j['total_tagihan']) ?></td>
@@ -275,7 +310,7 @@ include 'includes/navbar.php';
                                     <span class="badge bg-warning text-dark"><?= e($j['status']) ?></span>
                                 <?php endif; ?>
                             </td>
-                            <td class="text-end">
+                            <td class="text-end no-print">
                                 <?php if ($j['status'] === 'Lunas'): ?>
                                     <button class="btn btn-sm btn-light" disabled>Terbayar</button>
                                 <?php elseif ($selectedPinjaman['nama_status'] === 'Menunggu Pencairan'): ?>
@@ -301,6 +336,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalPencairan" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="angsuran_pinjaman.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="pencairan">
             <div class="modal-header">
                 <h6 class="modal-title fw-bold">Form Pencairan Dana Pinjaman</h6>
@@ -351,6 +387,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalBayarAngsuran" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="angsuran_pinjaman.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="bayar">
             <input type="hidden" name="id_jadwal" id="bayarIdJadwal" value="">
             <div class="modal-header">

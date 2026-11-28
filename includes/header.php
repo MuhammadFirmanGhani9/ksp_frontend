@@ -37,6 +37,31 @@ $current_role = current_role();
             display: flex;
             flex-direction: column;
             padding: 20px 14px;
+            transition: transform 0.2s ease;
+            z-index: 1045;
+        }
+        .sidebar-backdrop {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.5);
+            z-index: 1040;
+        }
+        @media (max-width: 991.98px) {
+            .sidebar {
+                position: fixed;
+                top: 0;
+                bottom: 0;
+                left: 0;
+                transform: translateX(-100%);
+                overflow-y: auto;
+            }
+            .sidebar.show {
+                transform: translateX(0);
+            }
+            .sidebar-backdrop.show {
+                display: block;
+            }
         }
         .sidebar-brand {
             font-size: 1.15rem;
@@ -47,6 +72,7 @@ $current_role = current_role();
             margin-bottom: 12px;
             display: flex;
             align-items: center;
+            justify-content: space-between;
             gap: 10px;
         }
         .sidebar-heading {
@@ -88,13 +114,18 @@ $current_role = current_role();
         .topbar {
             background: #ffffff;
             border-bottom: 1px solid #e2e8f0;
-            padding: 14px 28px;
+            padding: 12px 24px;
             display: flex;
             justify-content: space-between;
             align-items: center;
+            gap: 12px;
         }
         .content-body {
-            padding: 28px;
+            padding: 24px;
+        }
+        @media (max-width: 575.98px) {
+            .topbar { padding: 12px 16px; }
+            .content-body { padding: 16px; }
         }
         .stat-card {
             background: #ffffff;
@@ -110,11 +141,18 @@ $current_role = current_role();
             overflow: hidden;
             box-shadow: 0 1px 2px rgba(0,0,0,0.03);
         }
+        /* Cetak bersih (khusus area .print-only saat modal cetak terbuka) */
         @media print {
-            .sidebar, .topbar, .no-print { display: none !important; }
+            .sidebar, .topbar, .sidebar-backdrop, .no-print { display: none !important; }
             .content-body { padding: 0 !important; }
+            body.printing-modal > .wrapper { display: none !important; }
+            body.printing-modal .modal { position: static !important; display: block !important; overflow: visible !important; }
+            body.printing-modal .modal-dialog { max-width: 100% !important; margin: 0 !important; }
+            body.printing-modal .modal-content { border: none !important; box-shadow: none !important; }
+            body.printing-modal .modal-backdrop { display: none !important; }
         }
     </style>
 </head>
 <body>
+<div class="sidebar-backdrop" id="sidebarBackdrop" onclick="toggleSidebar()"></div>
 <div class="wrapper">

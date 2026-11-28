@@ -6,6 +6,7 @@ require_role(['Admin', 'Analis']);
 $pdo = db();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('analisis_pinjaman.php');
     $idPengajuan = (int)($_POST['id_pengajuan'] ?? 0);
     $tanggalAnalisis = trim((string)($_POST['tanggal_analisis'] ?? today_date()));
     $penghasilan = (float)($_POST['penghasilan_tercatat'] ?? 0);
@@ -147,6 +148,7 @@ include 'includes/navbar.php';
             </div>
         <?php else: ?>
             <form class="stat-card" method="POST" action="analisis_pinjaman.php">
+                <?= csrf_field() ?>
                 <input type="hidden" name="id_pengajuan" value="<?= (int)$selected['id_pengajuan'] ?>">
                 <h6 class="fw-bold border-bottom pb-2 mb-3 text-primary">
                     Lembar Analisis: <?= e($selected['no_pengajuan']) ?> (<?= e($selected['nama_lengkap']) ?>)

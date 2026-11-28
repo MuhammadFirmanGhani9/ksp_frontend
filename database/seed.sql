@@ -13,7 +13,8 @@ INSERT IGNORE INTO `peran` (`id_peran`, `nama_peran`, `created_at`, `updated_at`
 (2, 'Kasir', NOW(), NOW()),
 (3, 'Analis', NOW(), NOW()),
 (4, 'Manajer', NOW(), NOW()),
-(5, 'Petugas Penggajian', NOW(), NOW());
+(5, 'Petugas Penggajian', NOW(), NOW()),
+(6, 'Anggota', NOW(), NOW());
 
 -- 2. Master Pengguna (password: password123)
 INSERT IGNORE INTO `pengguna` (`id_pengguna`, `id_peran`, `nama_lengkap`, `username`, `password_hash`, `aktif`, `created_at`, `updated_at`) VALUES

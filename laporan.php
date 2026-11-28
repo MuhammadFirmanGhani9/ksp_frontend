@@ -5,6 +5,7 @@ require_login();
 $pdo = db();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('laporan.php');
     $action = (string)($_POST['action'] ?? '');
 
     if ($action === 'minta') {
@@ -42,33 +43,78 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             )->execute([$noPermintaan, $idJenisLaporan, $idPeriode, $today, current_user_id(), 'Menunggu Pengesahan', $ts, $ts]);
             $idPermintaan = (int)$pdo->lastInsertId();
 
-            // Hitung ringkasan riil dari database untuk periode terpilih
-            $stMasuk = $pdo->prepare("SELECT COALESCE(SUM(jumlah), 0) FROM transaksi_kas WHERE arah = 'Masuk' AND tanggal_transaksi BETWEEN ? AND ?");
-            $stMasuk->execute([$per['tanggal_mulai'], $per['tanggal_selesai']]);
-            $kasMasuk = (float)$stMasuk->fetchColumn();
+            $lines = [
+                "Jenis Laporan : {$namaLaporan}",
+                "Periode       : " . nama_bulan($bulan) . " {$tahun} ({$per['tanggal_mulai']} s/d {$per['tanggal_selesai']})",
+                str_repeat('-', 54),
+            ];
 
-            $stKeluar = $pdo->prepare("SELECT COALESCE(SUM(jumlah), 0) FROM transaksi_kas WHERE arah = 'Keluar' AND tanggal_transaksi BETWEEN ? AND ?");
-            $stKeluar->execute([$per['tanggal_mulai'], $per['tanggal_selesai']]);
-            $kasKeluar = (float)$stKeluar->fetchColumn();
+            if (stripos($namaLaporan, 'Kolektibilitas') !== false) {
+                $pinStat = $pdo->query(
+                    "SELECT sp.nama_status, COUNT(*) AS jml, COALESCE(SUM(p.pokok_pinjaman),0) AS pokok, COALESCE(SUM(p.sisa_pokok),0) AS sisa
+                     FROM pinjaman p
+                     JOIN status_pinjaman sp ON sp.id_status_pinjaman = p.id_status_pinjaman
+                     GROUP BY sp.nama_status"
+                )->fetchAll();
+                foreach ($pinStat as $ps) {
+                    $lines[] = sprintf("%-18s : %d rek | Pokok %s | Sisa %s", $ps['nama_status'], (int)$ps['jml'], rupiah($ps['pokok']), rupiah($ps['sisa']));
+                }
+                $telat = (int)$pdo->query(
+                    "SELECT COUNT(*) FROM jadwal_angsuran j
+                     JOIN pinjaman p ON p.id_pinjaman = j.id_pinjaman
+                     JOIN status_pinjaman sp ON sp.id_status_pinjaman = p.id_status_pinjaman
+                     WHERE sp.nama_status = 'Berjalan' AND j.status <> 'Lunas' AND j.tanggal_jatuh_tempo < CURDATE()"
+                )->fetchColumn();
+                $lines[] = "Jadwal Menunggak  : {$telat} angsuran lewat jatuh tempo";
+            } elseif (stripos($namaLaporan, 'Potongan Gaji') !== false) {
+                $stPay = $pdo->prepare(
+                    'SELECT COUNT(d.id_detail_potongan) AS jml_item,
+                            COALESCE(SUM(d.jumlah_tagihan), 0) AS total_tagihan,
+                            COALESCE(SUM(h.jumlah_terpotong), 0) AS total_terpotong
+                     FROM daftar_potongan_gaji df
+                     JOIN detail_potongan_gaji d ON d.id_daftar_potongan = df.id_daftar_potongan
+                     LEFT JOIN hasil_potongan_gaji h ON h.id_detail_potongan = d.id_detail_potongan
+                     WHERE df.id_periode = ?'
+                );
+                $stPay->execute([$idPeriode]);
+                $pay = $stPay->fetch();
+                $lines[] = "Total Item Tagihan : " . (int)($pay['jml_item'] ?? 0) . " item";
+                $lines[] = "Total Tagihan      : " . rupiah($pay['total_tagihan'] ?? 0);
+                $lines[] = "Total Terealisasi  : " . rupiah($pay['total_terpotong'] ?? 0);
+                $lines[] = "Selisih Belum Pot. : " . rupiah(max(0, (float)($pay['total_tagihan'] ?? 0) - (float)($pay['total_terpotong'] ?? 0)));
+            } else {
+                $stMasuk = $pdo->prepare("SELECT COALESCE(SUM(jumlah), 0) FROM transaksi_kas WHERE arah = 'Masuk' AND tanggal_transaksi BETWEEN ? AND ?");
+                $stMasuk->execute([$per['tanggal_mulai'], $per['tanggal_selesai']]);
+                $kasMasuk = (float)$stMasuk->fetchColumn();
 
-            $totalSimpanan = (float)$pdo->query("SELECT COALESCE(SUM(saldo), 0) FROM rekening_simpanan WHERE status = 'Aktif'")->fetchColumn();
-            $totalSisaPinjaman = (float)$pdo->query("SELECT COALESCE(SUM(sisa_pokok), 0) FROM pinjaman")->fetchColumn();
+                $stKeluar = $pdo->prepare("SELECT COALESCE(SUM(jumlah), 0) FROM transaksi_kas WHERE arah = 'Keluar' AND tanggal_transaksi BETWEEN ? AND ?");
+                $stKeluar->execute([$per['tanggal_mulai'], $per['tanggal_selesai']]);
+                $kasKeluar = (float)$stKeluar->fetchColumn();
 
-            $ringkasan = "Periode: " . nama_bulan($bulan) . " {$tahun} ({$per['tanggal_mulai']} s/d {$per['tanggal_selesai']})\n"
-                . "Kas Masuk Periode: " . rupiah($kasMasuk) . "\n"
-                . "Kas Keluar Periode: " . rupiah($kasKeluar) . "\n"
-                . "Surplus/Defisit Kas: " . rupiah($kasMasuk - $kasKeluar) . "\n"
-                . "Total Saldo Simpanan Aktif: " . rupiah($totalSimpanan) . "\n"
-                . "Total Sisa Pokok Pinjaman: " . rupiah($totalSisaPinjaman)
-                . ($catatan !== '' ? "\nCatatan: {$catatan}" : '');
+                $totalSimpanan = (float)$pdo->query("SELECT COALESCE(SUM(saldo), 0) FROM rekening_simpanan WHERE status = 'Aktif'")->fetchColumn();
+                $totalSisaPinjaman = (float)$pdo->query("SELECT COALESCE(SUM(sisa_pokok), 0) FROM pinjaman")->fetchColumn();
+                $jmlAnggota = (int)$pdo->query("SELECT COUNT(*) FROM anggota")->fetchColumn();
 
-            // Simpan file laporan HTML sederhana di uploads/laporan/
+                $lines[] = "Kas Masuk Periode          : " . rupiah($kasMasuk);
+                $lines[] = "Kas Keluar Periode         : " . rupiah($kasKeluar);
+                $lines[] = "Surplus / Defisit Kas      : " . rupiah($kasMasuk - $kasKeluar);
+                $lines[] = "Total Saldo Simpanan Aktif : " . rupiah($totalSimpanan);
+                $lines[] = "Total Sisa Pokok Pinjaman  : " . rupiah($totalSisaPinjaman);
+                $lines[] = "Total Anggota Terdaftar    : {$jmlAnggota} orang";
+            }
+
+            if ($catatan !== '') {
+                $lines[] = str_repeat('-', 54);
+                $lines[] = "Catatan: {$catatan}";
+            }
+            $ringkasan = implode("\n", $lines);
+
             $lapDir = __DIR__ . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'laporan';
             if (!is_dir($lapDir)) {
                 mkdir($lapDir, 0775, true);
             }
             $fileName = $noLaporan . '.txt';
-            file_put_contents($lapDir . DIRECTORY_SEPARATOR . $fileName, "KSP DIGITAL - {$namaLaporan}\nNo. Laporan: {$noLaporan}\nTanggal Buat: {$today}\n\n{$ringkasan}\n");
+            file_put_contents($lapDir . DIRECTORY_SEPARATOR . $fileName, "KSP DIGITAL\nNo. Laporan: {$noLaporan}\nTanggal Buat: {$today}\n\n{$ringkasan}\n");
             $relPath = 'uploads/laporan/' . $fileName;
 
             $pdo->prepare(
@@ -155,7 +201,7 @@ include 'includes/sidebar.php';
 include 'includes/navbar.php';
 ?>
 
-<div class="d-flex justify-content-between align-items-center mb-4">
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
     <div>
         <h4 class="fw-bold mb-1">Laporan Operasional & Pengesahan Arsip</h4>
         <p class="text-muted small mb-0">Alur permintaan laporan, rekapitulasi saldo dari database, hingga pengesahan arsip oleh pimpinan.</p>
@@ -216,7 +262,7 @@ include 'includes/navbar.php';
                                     <div class="text-muted mt-1"><?= e($lap['catatan_pengesahan']) ?></div>
                                 <?php endif; ?>
                             </td>
-                            <td class="text-end">
+                            <td class="text-end text-nowrap">
                                 <button class="btn btn-sm btn-outline-info"
                                         data-bs-toggle="modal"
                                         data-bs-target="#modalRingkasan"
@@ -246,6 +292,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalMintaLaporan" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="laporan.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="minta">
             <div class="modal-header">
                 <h6 class="modal-title fw-bold">Buat Permintaan & Generate Laporan</h6>
@@ -286,6 +333,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalSahkanLaporan" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="laporan.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="sahkan">
             <input type="hidden" name="id_laporan" id="sahIdLaporan" value="">
             <div class="modal-header">
@@ -325,14 +373,23 @@ include 'includes/navbar.php';
 
 <!-- Modal Ringkasan Isi Laporan -->
 <div class="modal fade" id="modalRingkasan" tabindex="-1">
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-lg">
         <div class="modal-content">
-            <div class="modal-header">
+            <div class="modal-header no-print">
                 <h6 class="modal-title fw-bold" id="ringJudul">Ringkasan Laporan</h6>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
-                <pre class="bg-light p-3 rounded border small mb-0" id="ringIsi" style="white-space: pre-wrap;"></pre>
+                <div class="border p-4 rounded bg-white">
+                    <div class="border-bottom pb-2 mb-3 d-flex justify-content-between">
+                        <strong>KSP DIGITAL — LAPORAN OPERASIONAL</strong>
+                        <span class="small text-muted" id="ringSubJudul"></span>
+                    </div>
+                    <pre class="bg-light p-3 rounded border small mb-0" id="ringIsi" style="white-space: pre-wrap; font-family: inherit;"></pre>
+                </div>
+            </div>
+            <div class="modal-footer no-print">
+                <button type="button" onclick="printModalOnly()" class="btn btn-dark btn-sm"><i class="bi bi-printer me-1"></i> Cetak Laporan</button>
             </div>
         </div>
     </div>
@@ -345,6 +402,7 @@ function isiSahkan(idLap, noLap) {
 }
 function lihatRingkasan(btn) {
     document.getElementById('ringJudul').textContent = btn.dataset.judul;
+    document.getElementById('ringSubJudul').textContent = btn.dataset.judul;
     document.getElementById('ringIsi').textContent = btn.dataset.isi;
 }
 </script>

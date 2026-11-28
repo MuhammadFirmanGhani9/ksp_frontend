@@ -5,6 +5,7 @@ require_login();
 $pdo = db();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('simpanan_wajib.php');
     $action = (string)($_POST['action'] ?? 'generate');
 
     if ($action === 'generate') {
@@ -60,6 +61,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($action === 'bayar') {
         $idKewajiban = (int)($_POST['id_kewajiban'] ?? 0);
+        $idMetode = (int)($_POST['id_metode_pembayaran'] ?? 0);
+        $tanggalBayar = trim((string)($_POST['tanggal_bayar'] ?? today_date()));
         try {
             $pdo->beginTransaction();
 
@@ -81,24 +84,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $idJenisWajib = get_or_create_ref($pdo, 'jenis_simpanan', 'id_jenis_simpanan', 'nama_simpanan', 'Simpanan Wajib');
             $idKategoriKas = get_or_create_ref($pdo, 'kategori_kas', 'id_kategori_kas', 'nama_kategori', 'Setoran Simpanan', ['arus' => 'Masuk']);
-            $idMetodeTunai = get_or_create_ref($pdo, 'metode_pembayaran', 'id_metode_pembayaran', 'nama_metode', 'Tunai');
+            if ($idMetode <= 0) {
+                $idMetode = get_or_create_ref($pdo, 'metode_pembayaran', 'id_metode_pembayaran', 'nama_metode', 'Tunai');
+            }
 
             $rek = get_or_create_rekening($pdo, (int)$kew['id_anggota'], $idJenisWajib, true);
             $jumlah = (float)$kew['jumlah_tagihan'];
             $saldoSebelum = (float)$rek['saldo'];
             $saldoSesudah = $saldoSebelum + $jumlah;
-            $today = today_date();
             $ts = now_ts();
 
             $ket = "Pelunasan Simpanan Wajib {$kew['nama_lengkap']} ({$kew['bulan']}/{$kew['tahun']})";
-            $kas = create_kas_and_kuitansi($pdo, $today, 'Masuk', $idKategoriKas, $idMetodeTunai, $jumlah, $ket, current_user_id());
+            $kas = create_kas_and_kuitansi($pdo, $tanggalBayar, 'Masuk', $idKategoriKas, $idMetode, $jumlah, $ket, current_user_id());
 
-            $noTrx = generate_code($pdo, 'transaksi_simpanan', 'no_transaksi_simpanan', 'SMP-' . date('Ym') . '-', 4);
-            $stmtTrx = $pdo->prepare(
+            $noTrx = generate_code($pdo, 'transaksi_simpanan', 'no_transaksi_simpanan', 'SMP-' . date('Ym', strtotime($tanggalBayar)) . '-', 4);
+            $pdo->prepare(
                 'INSERT INTO transaksi_simpanan (no_transaksi_simpanan, id_rekening, jenis_mutasi, tanggal_transaksi, jumlah, saldo_sebelum, saldo_sesudah, id_transaksi_kas, id_pengguna_petugas, created_at, updated_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-            );
-            $stmtTrx->execute([$noTrx, (int)$rek['id_rekening'], 'Setoran', $today, $jumlah, $saldoSebelum, $saldoSesudah, $kas['id_transaksi_kas'], current_user_id(), $ts, $ts]);
+            )->execute([$noTrx, (int)$rek['id_rekening'], 'Setoran', $tanggalBayar, $jumlah, $saldoSebelum, $saldoSesudah, $kas['id_transaksi_kas'], current_user_id(), $ts, $ts]);
 
             $pdo->prepare('UPDATE rekening_simpanan SET saldo = ?, updated_at = ? WHERE id_rekening = ?')
                 ->execute([$saldoSesudah, $ts, (int)$rek['id_rekening']]);
@@ -119,6 +122,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $listPeriode = $pdo->query('SELECT * FROM periode ORDER BY tahun DESC, bulan DESC')->fetchAll();
+$listMetode = $pdo->query('SELECT id_metode_pembayaran, nama_metode FROM metode_pembayaran ORDER BY id_metode_pembayaran')->fetchAll();
 $filterPeriode = (int)($_GET['periode'] ?? 0);
 $filterStatus = trim((string)($_GET['status'] ?? ''));
 
@@ -147,12 +151,26 @@ $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $listKewajiban = $stmt->fetchAll();
 
+// Hitung statistik ringkas
+$totalItem = count($listKewajiban);
+$jmlLunas = 0;
+$nomTotal = 0.0;
+$nomLunas = 0.0;
+foreach ($listKewajiban as $item) {
+    $nomTotal += (float)$item['jumlah_tagihan'];
+    if ($item['status'] === 'Lunas') {
+        $jmlLunas++;
+        $nomLunas += (float)$item['jumlah_tagihan'];
+    }
+}
+$persenLunas = $totalItem > 0 ? round(($jmlLunas / $totalItem) * 100) : 0;
+
 include 'includes/header.php';
 include 'includes/sidebar.php';
 include 'includes/navbar.php';
 ?>
 
-<div class="d-flex justify-content-between align-items-center mb-4">
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
     <div>
         <h4 class="fw-bold mb-1">Kewajiban Simpanan Wajib</h4>
         <p class="text-muted small mb-0">Pemantauan tagihan iuran wajib bulanan anggota dan pembuatan tagihan massal.</p>
@@ -160,6 +178,36 @@ include 'includes/navbar.php';
     <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modalGenerateWajib">
         <i class="bi bi-calendar-plus me-1"></i> Generate Tagihan Bulan Ini
     </button>
+</div>
+
+<!-- Ringkasan Progres Pelunasan -->
+<div class="stat-card mb-4">
+    <div class="row g-3 align-items-center">
+        <div class="col-md-3">
+            <small class="text-muted d-block">Total Tagihan</small>
+            <strong class="fs-5"><?= rupiah($nomTotal) ?></strong>
+            <div class="small text-muted"><?= $totalItem ?> tagihan</div>
+        </div>
+        <div class="col-md-3">
+            <small class="text-muted d-block">Terkumpul (Lunas)</small>
+            <strong class="fs-5 text-success"><?= rupiah($nomLunas) ?></strong>
+            <div class="small text-success"><?= $jmlLunas ?> lunas</div>
+        </div>
+        <div class="col-md-3">
+            <small class="text-muted d-block">Belum Lunas</small>
+            <strong class="fs-5 text-danger"><?= rupiah($nomTotal - $nomLunas) ?></strong>
+            <div class="small text-danger"><?= $totalItem - $jmlLunas ?> tagihan</div>
+        </div>
+        <div class="col-md-3">
+            <div class="d-flex justify-content-between small mb-1">
+                <span>Tingkat Pelunasan</span>
+                <strong><?= $persenLunas ?>%</strong>
+            </div>
+            <div class="progress" style="height: 10px;">
+                <div class="progress-bar bg-success" style="width: <?= $persenLunas ?>%"></div>
+            </div>
+        </div>
+    </div>
 </div>
 
 <div class="table-card">
@@ -194,9 +242,7 @@ include 'includes/navbar.php';
             </thead>
             <tbody>
                 <?php if (empty($listKewajiban)): ?>
-                    <tr>
-                        <td colspan="8" class="text-center text-muted py-4">Belum ada data tagihan simpanan wajib.</td>
-                    </tr>
+                    <tr><td colspan="8" class="text-center text-muted py-4">Belum ada data tagihan simpanan wajib.</td></tr>
                 <?php else: ?>
                     <?php foreach ($listKewajiban as $k): ?>
                         <tr>
@@ -213,13 +259,12 @@ include 'includes/navbar.php';
                             </td>
                             <td class="text-end">
                                 <?php if ($k['status'] !== 'Lunas'): ?>
-                                    <form method="POST" action="simpanan_wajib.php" class="d-inline">
-                                        <input type="hidden" name="action" value="bayar">
-                                        <input type="hidden" name="id_kewajiban" value="<?= (int)$k['id_kewajiban'] ?>">
-                                        <button type="submit" class="btn btn-sm btn-outline-success" onclick="return confirm('Catat pelunasan tunai simpanan wajib ini?')">
-                                            <i class="bi bi-check2"></i> Bayar
-                                        </button>
-                                    </form>
+                                    <button type="button" class="btn btn-sm btn-outline-success"
+                                            data-bs-toggle="modal"
+                                            data-bs-target="#modalBayarWajib"
+                                            onclick="isiBayarWajib(<?= (int)$k['id_kewajiban'] ?>, '<?= e($k['nama_lengkap']) ?>', '<?= sprintf('%02d/%d', (int)$k['bulan'], (int)$k['tahun']) ?>', '<?= e(rupiah($k['jumlah_tagihan'])) ?>')">
+                                        <i class="bi bi-check2"></i> Bayar
+                                    </button>
                                 <?php else: ?>
                                     <span class="text-muted small">Selesai</span>
                                 <?php endif; ?>
@@ -232,10 +277,44 @@ include 'includes/navbar.php';
     </div>
 </div>
 
+<!-- Modal Bayar Simpanan Wajib -->
+<div class="modal fade" id="modalBayarWajib" tabindex="-1">
+    <div class="modal-dialog">
+        <form class="modal-content" method="POST" action="simpanan_wajib.php">
+            <?= csrf_field() ?>
+            <input type="hidden" name="action" value="bayar">
+            <input type="hidden" name="id_kewajiban" id="bwId" value="">
+            <div class="modal-header">
+                <h6 class="modal-title fw-bold">Pelunasan Simpanan Wajib</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="alert alert-light border small py-2 mb-3" id="bwInfo">-</div>
+                <div class="mb-3">
+                    <label class="form-label small fw-semibold">Metode Pembayaran *</label>
+                    <select name="id_metode_pembayaran" class="form-select" required>
+                        <?php foreach ($listMetode as $mt): ?>
+                            <option value="<?= (int)$mt['id_metode_pembayaran'] ?>"><?= e($mt['nama_metode']) ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+                <div class="mb-0">
+                    <label class="form-label small fw-semibold">Tanggal Pembayaran *</label>
+                    <input type="date" name="tanggal_bayar" class="form-control" value="<?= today_date() ?>" required>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="submit" class="btn btn-success btn-sm">Konfirmasi Pelunasan</button>
+            </div>
+        </form>
+    </div>
+</div>
+
 <!-- Modal Generate Tagihan -->
 <div class="modal fade" id="modalGenerateWajib" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="simpanan_wajib.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="generate">
             <div class="modal-header">
                 <h6 class="modal-title fw-bold">Generate Kewajiban Simpanan Wajib</h6>
@@ -263,5 +342,12 @@ include 'includes/navbar.php';
         </form>
     </div>
 </div>
+
+<script>
+function isiBayarWajib(id, nama, periode, nominal) {
+    document.getElementById('bwId').value = id;
+    document.getElementById('bwInfo').textContent = nama + ' — Periode ' + periode + ' (' + nominal + ')';
+}
+</script>
 
 <?php include 'includes/footer.php'; ?>

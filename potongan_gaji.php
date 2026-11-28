@@ -4,7 +4,83 @@ require_login();
 
 $pdo = db();
 
+/**
+ * Helper internal: proses realisasi 1 baris detail_potongan_gaji (dalam transaksi aktif).
+ */
+function proses_realisasi_detail(PDO $pdo, array $det, float $jumlahTerpotong, string $tanggalTerima, string $alasan, ?string $pathBukti): string
+{
+    $idDetail = (int)$det['id_detail_potongan'];
+    $tagihan = (float)$det['jumlah_tagihan'];
+    $statusHasil = $jumlahTerpotong >= $tagihan ? 'Penuh' : ($jumlahTerpotong > 0 ? 'Sebagian' : 'Gagal');
+    $ts = now_ts();
+    $ym = date('Ym', strtotime($tanggalTerima));
+
+    $pdo->prepare(
+        'INSERT INTO hasil_potongan_gaji (id_detail_potongan, tanggal_terima, jumlah_terpotong, status, keterangan, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )->execute([$idDetail, $tanggalTerima, $jumlahTerpotong, $statusHasil, $alasan !== '' ? $alasan : null, $ts, $ts]);
+    $idHasil = (int)$pdo->lastInsertId();
+
+    $noBukti = generate_code($pdo, 'bukti_potongan_gaji', 'no_bukti', "BPG-{$ym}-", 4);
+    $pdo->prepare(
+        'INSERT INTO bukti_potongan_gaji (no_bukti, id_hasil_potongan, tanggal_bukti, path_file, id_pengguna_petugas, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )->execute([$noBukti, $idHasil, $tanggalTerima, $pathBukti, current_user_id(), $ts, $ts]);
+
+    if ($jumlahTerpotong > 0) {
+        $idMetodePotong = get_or_create_ref($pdo, 'metode_pembayaran', 'id_metode_pembayaran', 'nama_metode', 'Potong Gaji');
+        $idKatKas = get_or_create_ref($pdo, 'kategori_kas', 'id_kategori_kas', 'nama_kategori', 'Realisasi Potongan Gaji', ['arus' => 'Masuk']);
+        $ketKas = "Potongan Gaji ({$det['jenis_tagihan']}) - {$det['nama_lengkap']} ({$noBukti})";
+        $kas = create_kas_and_kuitansi($pdo, $tanggalTerima, 'Masuk', $idKatKas, $idMetodePotong, $jumlahTerpotong, $ketKas, current_user_id());
+
+        if ($statusHasil === 'Penuh') {
+            if ($det['jenis_tagihan'] === 'Simpanan Wajib') {
+                $pdo->prepare("UPDATE kewajiban_simpanan_wajib SET status = 'Lunas', updated_at = ? WHERE id_kewajiban = ?")
+                    ->execute([$ts, (int)$det['id_referensi_tagihan']]);
+
+                $idJenisWajib = get_or_create_ref($pdo, 'jenis_simpanan', 'id_jenis_simpanan', 'nama_simpanan', 'Simpanan Wajib');
+                $rek = get_or_create_rekening($pdo, (int)$det['id_anggota'], $idJenisWajib, true);
+                $sBefore = (float)$rek['saldo'];
+                $sAfter = $sBefore + $jumlahTerpotong;
+                $noTrxSmp = generate_code($pdo, 'transaksi_simpanan', 'no_transaksi_simpanan', "SMP-{$ym}-", 4);
+                $pdo->prepare(
+                    'INSERT INTO transaksi_simpanan (no_transaksi_simpanan, id_rekening, jenis_mutasi, tanggal_transaksi, jumlah, saldo_sebelum, saldo_sesudah, id_transaksi_kas, id_pengguna_petugas, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                )->execute([$noTrxSmp, (int)$rek['id_rekening'], 'Setoran', $tanggalTerima, $jumlahTerpotong, $sBefore, $sAfter, $kas['id_transaksi_kas'], current_user_id(), $ts, $ts]);
+                $pdo->prepare('UPDATE rekening_simpanan SET saldo = ?, updated_at = ? WHERE id_rekening = ?')
+                    ->execute([$sAfter, $ts, (int)$rek['id_rekening']]);
+            } elseif ($det['jenis_tagihan'] === 'Angsuran Pinjaman') {
+                $stJ = $pdo->prepare('SELECT j.*, p.sisa_pokok FROM jadwal_angsuran j JOIN pinjaman p ON p.id_pinjaman = j.id_pinjaman WHERE j.id_jadwal = ? FOR UPDATE');
+                $stJ->execute([(int)$det['id_referensi_tagihan']]);
+                if ($jdw = $stJ->fetch()) {
+                    $noBayar = generate_code($pdo, 'pembayaran_angsuran', 'no_pembayaran', "ANGS-{$ym}-", 4);
+                    $pdo->prepare(
+                        'INSERT INTO pembayaran_angsuran (no_pembayaran, id_jadwal, tanggal_bayar, jumlah_bayar, id_metode_pembayaran, id_transaksi_kas, id_pengguna_petugas, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                    )->execute([$noBayar, (int)$jdw['id_jadwal'], $tanggalTerima, $jumlahTerpotong, $idMetodePotong, $kas['id_transaksi_kas'], current_user_id(), $ts, $ts]);
+                    $pdo->prepare("UPDATE jadwal_angsuran SET status = 'Lunas', updated_at = ? WHERE id_jadwal = ?")
+                        ->execute([$ts, (int)$jdw['id_jadwal']]);
+                    $idPin = (int)$jdw['id_pinjaman'];
+                    $sisaBaru = max(0, round((float)$jdw['sisa_pokok'] - (float)$jdw['pokok_tagihan'], 2));
+                    $belum = (int)$pdo->query("SELECT COUNT(*) FROM jadwal_angsuran WHERE id_pinjaman = {$idPin} AND status <> 'Lunas'")->fetchColumn();
+                    if ($belum === 0 || $sisaBaru <= 0) {
+                        $idStLunas = get_or_create_ref($pdo, 'status_pinjaman', 'id_status_pinjaman', 'nama_status', 'Lunas');
+                        $pdo->prepare('UPDATE pinjaman SET sisa_pokok = 0, id_status_pinjaman = ?, updated_at = ? WHERE id_pinjaman = ?')
+                            ->execute([$idStLunas, $ts, $idPin]);
+                    } else {
+                        $pdo->prepare('UPDATE pinjaman SET sisa_pokok = ?, updated_at = ? WHERE id_pinjaman = ?')
+                            ->execute([$sisaBaru, $ts, $idPin]);
+                    }
+                }
+            }
+        }
+    }
+
+    return $noBukti;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('potongan_gaji.php');
     $action = (string)($_POST['action'] ?? '');
 
     if ($action === 'susun') {
@@ -20,11 +96,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $ts = now_ts();
             $today = today_date();
 
-            $stmtDf = $pdo->prepare(
+            $pdo->prepare(
                 'INSERT INTO daftar_potongan_gaji (no_daftar, id_periode, tanggal_buat, id_pengguna_pembuat, status, created_at, updated_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?)'
-            );
-            $stmtDf->execute([$noDaftar, $idPeriode, $today, current_user_id(), 'Tersusun', $ts, $ts]);
+            )->execute([$noDaftar, $idPeriode, $today, current_user_id(), 'Tersusun', $ts, $ts]);
             $idDaftar = (int)$pdo->lastInsertId();
 
             $stmtDet = $pdo->prepare(
@@ -34,7 +109,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $count = 0;
 
-            // 1. Tarik kewajiban simpanan wajib yang belum lunas pada periode tersebut
             $stWajib = $pdo->prepare(
                 "SELECT id_kewajiban, id_anggota, jumlah_tagihan
                  FROM kewajiban_simpanan_wajib
@@ -46,7 +120,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $count++;
             }
 
-            // 2. Tarik jadwal angsuran pinjaman yang jatuh tempo di bulan/tahun tersebut dan belum lunas
             $stAngs = $pdo->prepare(
                 "SELECT j.id_jadwal, p.id_anggota, j.total_tagihan
                  FROM jadwal_angsuran j
@@ -102,85 +175,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException('Detail tagihan potongan gaji tidak ditemukan.');
             }
 
-            $tagihan = (float)$det['jumlah_tagihan'];
-            if ($jumlahTerpotong >= $tagihan) {
-                $statusHasil = 'Penuh';
-            } elseif ($jumlahTerpotong > 0) {
-                $statusHasil = 'Sebagian';
-            } else {
-                $statusHasil = 'Gagal';
-            }
-
-            $ts = now_ts();
-            $stmtHasil = $pdo->prepare(
-                'INSERT INTO hasil_potongan_gaji (id_detail_potongan, tanggal_terima, jumlah_terpotong, status, keterangan, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)'
-            );
-            $stmtHasil->execute([$idDetail, $tanggalTerima, $jumlahTerpotong, $statusHasil, $alasan !== '' ? $alasan : null, $ts, $ts]);
-            $idHasil = (int)$pdo->lastInsertId();
-
-            $pathBukti = null;
-            if (!empty($_FILES['file_bukti']['name'])) {
-                $pathBukti = handle_upload($_FILES['file_bukti'], 'bukti_potongan');
-            }
-
-            $ym = date('Ym', strtotime($tanggalTerima));
-            $noBukti = generate_code($pdo, 'bukti_potongan_gaji', 'no_bukti', "BPG-{$ym}-", 4);
-            $pdo->prepare(
-                'INSERT INTO bukti_potongan_gaji (no_bukti, id_hasil_potongan, tanggal_bukti, path_file, id_pengguna_petugas, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)'
-            )->execute([$noBukti, $idHasil, $tanggalTerima, $pathBukti, current_user_id(), $ts, $ts]);
-
-            // Jika ada nominal terpotong, catat kas masuk & lunasi tagihan terkait jika penuh
-            if ($jumlahTerpotong > 0) {
-                $idMetodePotong = get_or_create_ref($pdo, 'metode_pembayaran', 'id_metode_pembayaran', 'nama_metode', 'Potong Gaji');
-                $idKatKas = get_or_create_ref($pdo, 'kategori_kas', 'id_kategori_kas', 'nama_kategori', 'Realisasi Potongan Gaji', ['arus' => 'Masuk']);
-                $ketKas = "Potongan Gaji ({$det['jenis_tagihan']}) - {$det['nama_lengkap']} ({$noBukti})";
-                $kas = create_kas_and_kuitansi($pdo, $tanggalTerima, 'Masuk', $idKatKas, $idMetodePotong, $jumlahTerpotong, $ketKas, current_user_id());
-
-                if ($statusHasil === 'Penuh') {
-                    if ($det['jenis_tagihan'] === 'Simpanan Wajib') {
-                        $pdo->prepare("UPDATE kewajiban_simpanan_wajib SET status = 'Lunas', updated_at = ? WHERE id_kewajiban = ?")
-                            ->execute([$ts, (int)$det['id_referensi_tagihan']]);
-
-                        $idJenisWajib = get_or_create_ref($pdo, 'jenis_simpanan', 'id_jenis_simpanan', 'nama_simpanan', 'Simpanan Wajib');
-                        $rek = get_or_create_rekening($pdo, (int)$det['id_anggota'], $idJenisWajib, true);
-                        $sBefore = (float)$rek['saldo'];
-                        $sAfter = $sBefore + $jumlahTerpotong;
-                        $noTrxSmp = generate_code($pdo, 'transaksi_simpanan', 'no_transaksi_simpanan', "SMP-{$ym}-", 4);
-                        $pdo->prepare(
-                            'INSERT INTO transaksi_simpanan (no_transaksi_simpanan, id_rekening, jenis_mutasi, tanggal_transaksi, jumlah, saldo_sebelum, saldo_sesudah, id_transaksi_kas, id_pengguna_petugas, created_at, updated_at)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-                        )->execute([$noTrxSmp, (int)$rek['id_rekening'], 'Setoran', $tanggalTerima, $jumlahTerpotong, $sBefore, $sAfter, $kas['id_transaksi_kas'], current_user_id(), $ts, $ts]);
-                        $pdo->prepare('UPDATE rekening_simpanan SET saldo = ?, updated_at = ? WHERE id_rekening = ?')
-                            ->execute([$sAfter, $ts, (int)$rek['id_rekening']]);
-                    } elseif ($det['jenis_tagihan'] === 'Angsuran Pinjaman') {
-                        $stJ = $pdo->prepare('SELECT j.*, p.sisa_pokok FROM jadwal_angsuran j JOIN pinjaman p ON p.id_pinjaman = j.id_pinjaman WHERE j.id_jadwal = ? FOR UPDATE');
-                        $stJ->execute([(int)$det['id_referensi_tagihan']]);
-                        if ($jdw = $stJ->fetch()) {
-                            $noBayar = generate_code($pdo, 'pembayaran_angsuran', 'no_pembayaran', "ANGS-{$ym}-", 4);
-                            $pdo->prepare(
-                                'INSERT INTO pembayaran_angsuran (no_pembayaran, id_jadwal, tanggal_bayar, jumlah_bayar, id_metode_pembayaran, id_transaksi_kas, id_pengguna_petugas, created_at, updated_at)
-                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-                            )->execute([$noBayar, (int)$jdw['id_jadwal'], $tanggalTerima, $jumlahTerpotong, $idMetodePotong, $kas['id_transaksi_kas'], current_user_id(), $ts, $ts]);
-                            $pdo->prepare("UPDATE jadwal_angsuran SET status = 'Lunas', updated_at = ? WHERE id_jadwal = ?")
-                                ->execute([$ts, (int)$jdw['id_jadwal']]);
-                            $sisaBaru = max(0, round((float)$jdw['sisa_pokok'] - (float)$jdw['pokok_tagihan'], 2));
-                            $pdo->prepare('UPDATE pinjaman SET sisa_pokok = ?, updated_at = ? WHERE id_pinjaman = ?')
-                                ->execute([$sisaBaru, $ts, (int)$jdw['id_pinjaman']]);
-                        }
-                    }
-                }
-            }
+            $pathBukti = !empty($_FILES['file_bukti']['name']) ? handle_upload($_FILES['file_bukti'], 'bukti_potongan') : null;
+            $noBukti = proses_realisasi_detail($pdo, $det, $jumlahTerpotong, $tanggalTerima, $alasan, $pathBukti);
 
             $pdo->commit();
-            set_flash('success', "Realisasi potongan gaji untuk {$det['nama_lengkap']} ({$statusHasil}) berhasil disimpan dengan bukti {$noBukti}.");
+            set_flash('success', "Realisasi potongan gaji untuk {$det['nama_lengkap']} berhasil disimpan dengan bukti {$noBukti}.");
             redirect_to('potongan_gaji.php?daftar=' . (int)$det['id_daftar_potongan']);
         } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
             set_flash('danger', 'Gagal menyimpan realisasi potongan gaji: ' . $e->getMessage());
+            redirect_to('potongan_gaji.php');
+        }
+    }
+
+    if ($action === 'realisasi_semua') {
+        $idDaftar = (int)($_POST['id_daftar_potongan'] ?? 0);
+        try {
+            $pdo->beginTransaction();
+
+            $stPending = $pdo->prepare(
+                "SELECT d.*, a.nama_lengkap
+                 FROM detail_potongan_gaji d
+                 JOIN anggota a ON a.id_anggota = d.id_anggota
+                 WHERE d.id_daftar_potongan = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM hasil_potongan_gaji h
+                       WHERE h.id_detail_potongan = d.id_detail_potongan AND h.status = 'Penuh'
+                   )"
+            );
+            $stPending->execute([$idDaftar]);
+            $items = $stPending->fetchAll();
+
+            $count = 0;
+            foreach ($items as $det) {
+                proses_realisasi_detail($pdo, $det, (float)$det['jumlah_tagihan'], today_date(), 'Realisasi massal payroll', null);
+                $count++;
+            }
+
+            $pdo->prepare("UPDATE daftar_potongan_gaji SET status = 'Selesai', updated_at = ? WHERE id_daftar_potongan = ?")
+                ->execute([now_ts(), $idDaftar]);
+
+            $pdo->commit();
+            set_flash('success', "Realisasi massal selesai: {$count} tagihan potongan gaji berhasil dilunasi penuh.");
+            redirect_to('potongan_gaji.php?daftar=' . $idDaftar);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            set_flash('danger', 'Gagal memproses realisasi massal: ' . $e->getMessage());
             redirect_to('potongan_gaji.php');
         }
     }
@@ -198,7 +242,7 @@ $selectedDaftarId = (int)($_GET['daftar'] ?? (!empty($listDaftar) ? (int)$listDa
 $listDetail = [];
 if ($selectedDaftarId > 0) {
     $stDet = $pdo->prepare(
-        'SELECT d.*, a.no_anggota, a.nama_lengkap,
+        'SELECT d.*, a.no_anggota, a.nama_lengkap, a.nip_id_karyawan,
                 h.id_hasil_potongan, h.jumlah_terpotong, h.status AS status_hasil, h.tanggal_terima, h.keterangan,
                 b.no_bukti, b.path_file
          FROM detail_potongan_gaji d
@@ -214,6 +258,33 @@ if ($selectedDaftarId > 0) {
     $listDetail = $stDet->fetchAll();
 }
 
+if (($_GET['export'] ?? '') === 'csv' && $selectedDaftarId > 0) {
+    $rows = [];
+    foreach ($listDetail as $d) {
+        $rows[] = [
+            $d['no_anggota'], $d['nip_id_karyawan'], $d['nama_lengkap'],
+            $d['jenis_tagihan'], $d['jumlah_tagihan'], $d['jumlah_terpotong'] ?? 0,
+            $d['status_hasil'] ?? 'Belum Direalisasi', $d['no_bukti'] ?? '-',
+        ];
+    }
+    export_csv(
+        'potongan_gaji_batch_' . $selectedDaftarId . '_' . date('Ymd') . '.csv',
+        ['No. Anggota', 'NIP', 'Nama Anggota', 'Jenis Tagihan', 'Jumlah Tagihan', 'Terealisasi', 'Status', 'No. Bukti'],
+        $rows
+    );
+}
+
+$totalTagihan = 0.0;
+$totalRealisasi = 0.0;
+$pendingCount = 0;
+foreach ($listDetail as $d) {
+    $totalTagihan += (float)$d['jumlah_tagihan'];
+    $totalRealisasi += (float)($d['jumlah_terpotong'] ?? 0);
+    if (($d['status_hasil'] ?? '') !== 'Penuh') {
+        $pendingCount++;
+    }
+}
+
 include 'includes/header.php';
 include 'includes/sidebar.php';
 include 'includes/navbar.php';
@@ -224,7 +295,7 @@ include 'includes/navbar.php';
         <h4 class="fw-bold mb-1">Rekap & Realisasi Potongan Gaji (Payroll)</h4>
         <p class="text-muted small mb-0">Daftar tagihan pemotongan gaji bulanan dan pencatatan realisasi dari bagian penggajian.</p>
     </div>
-    <div class="d-flex gap-2">
+    <div class="d-flex flex-wrap gap-2">
         <?php if (!empty($listDaftar)): ?>
             <form method="GET" action="potongan_gaji.php">
                 <select name="daftar" class="form-select form-select-sm" onchange="this.form.submit()">
@@ -235,12 +306,50 @@ include 'includes/navbar.php';
                     <?php endforeach; ?>
                 </select>
             </form>
+            <a href="potongan_gaji.php?daftar=<?= $selectedDaftarId ?>&export=csv" class="btn btn-outline-success btn-sm">
+                <i class="bi bi-file-earmark-spreadsheet me-1"></i> Export CSV
+            </a>
         <?php endif; ?>
         <button class="btn btn-primary btn-sm text-nowrap" data-bs-toggle="modal" data-bs-target="#modalSusunDaftar">
-            <i class="bi bi-file-earmark-spreadsheet me-1"></i> Susun Daftar Baru
+            <i class="bi bi-plus-circle me-1"></i> Susun Daftar Baru
         </button>
     </div>
 </div>
+
+<?php if (!empty($listDetail)): ?>
+    <div class="row g-3 mb-4">
+        <div class="col-md-4">
+            <div class="stat-card border-start border-4 border-primary">
+                <small class="text-muted fw-semibold">Total Tagihan Payroll</small>
+                <h4 class="fw-bold mt-1 mb-0"><?= rupiah($totalTagihan) ?></h4>
+            </div>
+        </div>
+        <div class="col-md-4">
+            <div class="stat-card border-start border-4 border-success">
+                <small class="text-muted fw-semibold">Total Terealisasi</small>
+                <h4 class="fw-bold text-success mt-1 mb-0"><?= rupiah($totalRealisasi) ?></h4>
+            </div>
+        </div>
+        <div class="col-md-4">
+            <div class="stat-card border-start border-4 border-warning d-flex justify-content-between align-items-center">
+                <div>
+                    <small class="text-muted fw-semibold">Belum Terpotong</small>
+                    <h4 class="fw-bold text-danger mt-1 mb-0"><?= rupiah(max(0, $totalTagihan - $totalRealisasi)) ?></h4>
+                </div>
+                <?php if ($pendingCount > 0): ?>
+                    <form method="POST" action="potongan_gaji.php">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="realisasi_semua">
+                        <input type="hidden" name="id_daftar_potongan" value="<?= $selectedDaftarId ?>">
+                        <button type="submit" class="btn btn-sm btn-success" onclick="return confirm('Realisasikan penuh semua <?= $pendingCount ?> tagihan yang tersisa?')">
+                            <i class="bi bi-check-all"></i> Realisasi Semua
+                        </button>
+                    </form>
+                <?php endif; ?>
+            </div>
+        </div>
+    </div>
+<?php endif; ?>
 
 <div class="table-card">
     <div class="table-responsive">
@@ -267,7 +376,7 @@ include 'includes/navbar.php';
                 <?php else: ?>
                     <?php foreach ($listDetail as $d): ?>
                         <tr>
-                            <td><strong><?= e($d['nama_lengkap']) ?></strong><br><small class="text-muted"><?= e($d['no_anggota']) ?></small></td>
+                            <td><strong><?= e($d['nama_lengkap']) ?></strong><br><small class="text-muted"><?= e($d['no_anggota']) ?> • <?= e($d['nip_id_karyawan']) ?></small></td>
                             <td>
                                 <span class="badge <?= $d['jenis_tagihan'] === 'Simpanan Wajib' ? 'bg-info text-dark' : 'bg-primary' ?>">
                                     <?= e($d['jenis_tagihan']) ?>
@@ -325,6 +434,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalSusunDaftar" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="potongan_gaji.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="susun">
             <div class="modal-header">
                 <h6 class="modal-title fw-bold">Susun Daftar Potongan Gaji</h6>
@@ -354,6 +464,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalRealisasiGaji" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="potongan_gaji.php" enctype="multipart/form-data">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="realisasi">
             <input type="hidden" name="id_detail_potongan" id="realIdDetail" value="">
             <div class="modal-header">

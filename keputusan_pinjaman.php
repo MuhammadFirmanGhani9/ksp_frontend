@@ -6,6 +6,7 @@ require_role(['Admin', 'Manajer']);
 $pdo = db();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('keputusan_pinjaman.php');
     $action = (string)($_POST['action'] ?? '');
 
     if ($action === 'keputusan') {
@@ -301,6 +302,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalKeputusan" tabindex="-1">
     <div class="modal-dialog modal-lg">
         <form class="modal-content" method="POST" action="keputusan_pinjaman.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="keputusan">
             <input type="hidden" name="id_pengajuan" id="kepIdPengajuan" value="">
             <div class="modal-header">
@@ -354,6 +356,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalAkad" tabindex="-1">
     <div class="modal-dialog modal-lg">
         <form class="modal-content" method="POST" action="keputusan_pinjaman.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="akad">
             <input type="hidden" name="id_keputusan" id="akadIdKeputusan" value="">
             <div class="modal-header">

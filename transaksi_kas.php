@@ -5,6 +5,7 @@ require_login();
 $pdo = db();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('transaksi_kas.php');
     $idKategoriKas = (int)($_POST['id_kategori_kas'] ?? 0);
     $nominal = (float)($_POST['nominal'] ?? 0);
     $tanggal = trim((string)($_POST['tanggal'] ?? today_date()));
@@ -68,43 +69,115 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     redirect_to('transaksi_kas.php');
 }
 
-// Ringkasan Arus Kas
-$sumMasuk = (float)$pdo->query("SELECT COALESCE(SUM(jumlah), 0) FROM transaksi_kas WHERE arah = 'Masuk'")->fetchColumn();
-$sumKeluar = (float)$pdo->query("SELECT COALESCE(SUM(jumlah), 0) FROM transaksi_kas WHERE arah = 'Keluar'")->fetchColumn();
-$saldoKas = $sumMasuk - $sumKeluar;
+// Filter Buku Kas
+$fArah = trim((string)($_GET['arah'] ?? ''));
+$fKat = (int)($_GET['kategori'] ?? 0);
+$fDari = trim((string)($_GET['dari'] ?? ''));
+$fSampai = trim((string)($_GET['sampai'] ?? ''));
+$fQ = trim((string)($_GET['q'] ?? ''));
 
-$listKas = $pdo->query(
-    'SELECT tk.*, kk.nama_kategori, mp.nama_metode, u.nama_lengkap AS nama_bendahara,
-            k.no_kuitansi, k.tanggal_cetak,
-            tb.no_referensi_transfer, tb.no_rekening_tujuan, b.nama_bank
-     FROM transaksi_kas tk
-     JOIN kategori_kas kk ON kk.id_kategori_kas = tk.id_kategori_kas
-     JOIN metode_pembayaran mp ON mp.id_metode_pembayaran = tk.id_metode_pembayaran
-     JOIN pengguna u ON u.id_pengguna = tk.id_pengguna_bendahara
-     LEFT JOIN kuitansi k ON k.id_transaksi_kas = tk.id_transaksi_kas
-     LEFT JOIN transfer_bank tb ON tb.id_transaksi_kas = tk.id_transaksi_kas
-     LEFT JOIN bank b ON b.id_bank = tb.id_bank
-     ORDER BY tk.id_transaksi_kas DESC
-     LIMIT 100'
-)->fetchAll();
+$where = [];
+$params = [];
+if (in_array($fArah, ['Masuk', 'Keluar'], true)) {
+    $where[] = 'tk.arah = ?';
+    $params[] = $fArah;
+}
+if ($fKat > 0) {
+    $where[] = 'tk.id_kategori_kas = ?';
+    $params[] = $fKat;
+}
+if ($fDari !== '') {
+    $where[] = 'tk.tanggal_transaksi >= ?';
+    $params[] = $fDari;
+}
+if ($fSampai !== '') {
+    $where[] = 'tk.tanggal_transaksi <= ?';
+    $params[] = $fSampai;
+}
+if ($fQ !== '') {
+    $where[] = '(tk.no_transaksi LIKE ? OR tk.keterangan LIKE ? OR k.no_kuitansi LIKE ?)';
+    $like = '%' . $fQ . '%';
+    array_push($params, $like, $like, $like);
+}
+
+$sqlKas = 'SELECT tk.*, kk.nama_kategori, mp.nama_metode, u.nama_lengkap AS nama_bendahara,
+                  k.no_kuitansi, k.tanggal_cetak,
+                  tb.no_referensi_transfer, tb.no_rekening_tujuan, b.nama_bank
+           FROM transaksi_kas tk
+           JOIN kategori_kas kk ON kk.id_kategori_kas = tk.id_kategori_kas
+           JOIN metode_pembayaran mp ON mp.id_metode_pembayaran = tk.id_metode_pembayaran
+           JOIN pengguna u ON u.id_pengguna = tk.id_pengguna_bendahara
+           LEFT JOIN kuitansi k ON k.id_transaksi_kas = tk.id_transaksi_kas
+           LEFT JOIN transfer_bank tb ON tb.id_transaksi_kas = tk.id_transaksi_kas
+           LEFT JOIN bank b ON b.id_bank = tb.id_bank';
+if ($where) {
+    $sqlKas .= ' WHERE ' . implode(' AND ', $where);
+}
+$sqlKas .= ' ORDER BY tk.id_transaksi_kas DESC LIMIT 200';
+
+$stmtKas = $pdo->prepare($sqlKas);
+$stmtKas->execute($params);
+$listKas = $stmtKas->fetchAll();
+
+if (($_GET['export'] ?? '') === 'csv') {
+    $rows = [];
+    foreach ($listKas as $r) {
+        $rows[] = [
+            $r['no_kuitansi'] ?: '-', $r['no_transaksi'], $r['tanggal_transaksi'],
+            $r['arah'], $r['nama_kategori'], $r['nama_metode'],
+            $r['jumlah'], $r['keterangan'], $r['nama_bendahara'],
+        ];
+    }
+    export_csv(
+        'buku_kas_' . date('Ymd') . '.csv',
+        ['No. Kuitansi', 'No. Transaksi', 'Tanggal', 'Arus', 'Kategori', 'Metode', 'Nominal', 'Keterangan', 'Bendahara'],
+        $rows
+    );
+}
+
+// Ringkasan sesuai filter
+$sumMasuk = 0.0;
+$sumKeluar = 0.0;
+foreach ($listKas as $r) {
+    if ($r['arah'] === 'Masuk') {
+        $sumMasuk += (float)$r['jumlah'];
+    } else {
+        $sumKeluar += (float)$r['jumlah'];
+    }
+}
+$saldoKas = $sumMasuk - $sumKeluar;
 
 $listKategori = $pdo->query('SELECT * FROM kategori_kas ORDER BY arus, nama_kategori')->fetchAll();
 $listMetode = $pdo->query('SELECT * FROM metode_pembayaran ORDER BY id_metode_pembayaran')->fetchAll();
 $listBank = $pdo->query('SELECT * FROM bank ORDER BY nama_bank')->fetchAll();
+
+$exportQuery = http_build_query(array_filter([
+    'arah'     => $fArah,
+    'kategori' => $fKat ?: null,
+    'dari'     => $fDari,
+    'sampai'   => $fSampai,
+    'q'        => $fQ,
+    'export'   => 'csv',
+]));
 
 include 'includes/header.php';
 include 'includes/sidebar.php';
 include 'includes/navbar.php';
 ?>
 
-<div class="d-flex justify-content-between align-items-center mb-4">
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
     <div>
         <h4 class="fw-bold mb-1">Buku Kas, Transfer Bank & Kuitansi</h4>
         <p class="text-muted small mb-0">Pencatatan arus kas masuk/keluar operasional koperasi serta pencetakan kuitansi resmi.</p>
     </div>
-    <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modalKas">
-        <i class="bi bi-plus-circle me-1"></i> Catat Transaksi Kas
-    </button>
+    <div class="d-flex gap-2">
+        <a href="transaksi_kas.php?<?= e($exportQuery) ?>" class="btn btn-outline-success btn-sm">
+            <i class="bi bi-file-earmark-spreadsheet me-1"></i> Export CSV
+        </a>
+        <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modalKas">
+            <i class="bi bi-plus-circle me-1"></i> Catat Transaksi Kas
+        </button>
+    </div>
 </div>
 
 <div class="row g-3 mb-4">
@@ -129,6 +202,28 @@ include 'includes/navbar.php';
 </div>
 
 <div class="table-card">
+    <form method="GET" action="transaksi_kas.php" class="p-3 border-bottom bg-white d-flex flex-wrap gap-2 align-items-center">
+        <input type="text" name="q" value="<?= e($fQ) ?>" class="form-control form-control-sm" style="max-width: 200px;" placeholder="Cari no. kuitansi / ket...">
+        <select name="arah" class="form-select form-select-sm w-auto">
+            <option value="">Semua Arus</option>
+            <option value="Masuk" <?= $fArah === 'Masuk' ? 'selected' : '' ?>>Kas Masuk</option>
+            <option value="Keluar" <?= $fArah === 'Keluar' ? 'selected' : '' ?>>Kas Keluar</option>
+        </select>
+        <select name="kategori" class="form-select form-select-sm w-auto">
+            <option value="0">Semua Kategori</option>
+            <?php foreach ($listKategori as $kat): ?>
+                <option value="<?= (int)$kat['id_kategori_kas'] ?>" <?= $fKat === (int)$kat['id_kategori_kas'] ? 'selected' : '' ?>>
+                    <?= e($kat['nama_kategori']) ?>
+                </option>
+            <?php endforeach; ?>
+        </select>
+        <input type="date" name="dari" value="<?= e($fDari) ?>" class="form-control form-control-sm w-auto" title="Dari tanggal">
+        <input type="date" name="sampai" value="<?= e($fSampai) ?>" class="form-control form-control-sm w-auto" title="Sampai tanggal">
+        <button type="submit" class="btn btn-sm btn-outline-primary">Filter</button>
+        <?php if ($fArah !== '' || $fKat > 0 || $fDari !== '' || $fSampai !== '' || $fQ !== ''): ?>
+            <a href="transaksi_kas.php" class="btn btn-sm btn-outline-secondary">Reset</a>
+        <?php endif; ?>
+    </form>
     <div class="table-responsive">
         <table class="table table-hover align-middle mb-0">
             <thead class="table-light">
@@ -144,7 +239,7 @@ include 'includes/navbar.php';
             </thead>
             <tbody>
                 <?php if (empty($listKas)): ?>
-                    <tr><td colspan="7" class="text-center text-muted py-4">Belum ada transaksi kas.</td></tr>
+                    <tr><td colspan="7" class="text-center text-muted py-4">Belum ada transaksi kas yang sesuai filter.</td></tr>
                 <?php else: ?>
                     <?php foreach ($listKas as $row): ?>
                         <?php $isMasuk = $row['arah'] === 'Masuk'; ?>
@@ -199,6 +294,7 @@ include 'includes/navbar.php';
 <div class="modal fade" id="modalKas" tabindex="-1">
     <div class="modal-dialog">
         <form class="modal-content" method="POST" action="transaksi_kas.php">
+            <?= csrf_field() ?>
             <div class="modal-header">
                 <h6 class="modal-title fw-bold">Catat Transaksi Kas & Detail Transfer</h6>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -286,7 +382,7 @@ include 'includes/navbar.php';
                 </div>
             </div>
             <div class="modal-footer no-print">
-                <button type="button" onclick="window.print()" class="btn btn-dark btn-sm"><i class="bi bi-printer me-1"></i> Cetak Kuitansi</button>
+                <button type="button" onclick="printModalOnly()" class="btn btn-dark btn-sm"><i class="bi bi-printer me-1"></i> Cetak Kuitansi</button>
             </div>
         </div>
     </div>

@@ -17,6 +17,7 @@ $autoNoFormulir = generate_code($pdo, 'pendaftaran_anggota', 'no_formulir', "REG
 $autoNoBukti = generate_code($pdo, 'pendaftaran_anggota', 'no_bukti_pendaftaran', "BKT-REG-{$ym}-", 3);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    require_csrf('pendaftaran_anggota.php');
     $nik = trim((string)($_POST['nik'] ?? ''));
     $namaLengkap = trim((string)($_POST['nama_lengkap'] ?? ''));
     $tempatLahir = trim((string)($_POST['tempat_lahir'] ?? ''));
@@ -154,6 +155,7 @@ include 'includes/navbar.php';
 </div>
 
 <form action="pendaftaran_anggota.php" method="POST" enctype="multipart/form-data">
+    <?= csrf_field() ?>
     <div class="row g-4">
         <!-- Kolom Kiri: Biodata & Kepegawaian -->
         <div class="col-lg-8">
